@@ -11,7 +11,6 @@ import {
   ApiError,
   applySlots,
   buildFastPreviewUrl,
-  buildImageUrl,
   buildStreamImageUrl,
   cancelPrompt,
   clientId,
@@ -22,7 +21,6 @@ import {
   fetchWorkflows,
   getConfig,
   getIntegrations,
-  imageFromOutput,
   MAX_SEED,
   randomSeed,
   switchWorkflow,
@@ -45,6 +43,10 @@ import { fetchTags, readTagCache, writeTagCache } from "./tags.js";
 
 const PROMPT_TYPES = new Set(["prompt", "negative"]);
 const LIST_TYPES = new Set(["lm_loras", "pv_tiles"]);
+const MAIN_GROUP_TYPES = new Set(["prompt", "negative", "lm_loras", "pv_tiles"]);
+const RICH_SLOT_TYPES = new Set(["prompt", "negative", "lm_loras", "pv_tiles"]);
+const DEFAULT_COLLECTION_ID = "advanced";
+const DEFAULT_COLLECTION_TITLE = "高级参数";
 const RESOLUTION_ALIGNMENTS = [8, 16, 32, 64];
 const RESOLUTION_CANVAS_LIMITS = [2048, 4096, 8192];
 const RESOLUTION_MIN = 16;
@@ -72,6 +74,8 @@ const tags = shallowRef([]);
 const workflowList = shallowRef([]);
 const loraTrayRefs = new Map();
 const values = reactive({});
+const collectionOpen = reactive({});
+const collectionDefaultCollapsed = new Map();
 const dirtyKeys = new Set();
 const promptRefs = new Map();
 const listRemovals = new Map();
@@ -103,7 +107,6 @@ const state = reactive({
   activeSamplerNode: null,
   imageError: false,
   tagsStatus: "loading",
-  advancedOpen: false,
   integrations: { prompt_vault: false },
   vault: null,
   vaultStatus: "idle",
@@ -134,11 +137,93 @@ let resolutionPresetLoad = null;
 
 const slots = computed(() => state.config?.slots || []);
 const promptSlots = computed(() => slots.value.filter((slot) => PROMPT_TYPES.has(slot.type)));
-const loraSlots = computed(() => slots.value.filter((slot) => slot.type === "lm_loras"));
-const tileSlots = computed(() => slots.value.filter((slot) => slot.type === "pv_tiles"));
-const advancedSlots = computed(() =>
-  slots.value.filter((slot) => !PROMPT_TYPES.has(slot.type) && !LIST_TYPES.has(slot.type)),
+const collections = computed(() => {
+  const raw = state.config?.collections;
+  if (Array.isArray(raw) && raw.length) {
+    return raw.map((col) => ({
+      id: String(col.id),
+      title: String(col.title || "未命名集合"),
+      collapsed: col.collapsed !== false,
+    }));
+  }
+  return [{ id: DEFAULT_COLLECTION_ID, title: DEFAULT_COLLECTION_TITLE, collapsed: true }];
+});
+
+function slotToken(slot) {
+  return `slot:${slot.node_id}::${slot.field}`;
+}
+
+function dividerToken(divider) {
+  return `divider:${divider.id}`;
+}
+
+function effectiveGroup(slot) {
+  const cols = collections.value;
+  const g = String(slot?.group || "").trim();
+  if (g === "main" || cols.some((col) => col.id === g)) return g;
+  return MAIN_GROUP_TYPES.has(slot?.type) ? "main" : cols[0].id;
+}
+
+function effectiveDividerGroup(divider) {
+  const cols = collections.value;
+  const g = String(divider?.group || "").trim();
+  if (g === "main" || cols.some((col) => col.id === g)) return g;
+  return cols[0].id;
+}
+
+function itemsForGroup(groupId) {
+  const slotMap = new Map(slots.value.map((slot) => [slotToken(slot), slot]));
+  const rawDividers = Array.isArray(state.config?.dividers) ? state.config.dividers : [];
+  const divMap = new Map(rawDividers.filter((d) => d?.id).map((d) => [dividerToken(d), d]));
+  const seen = new Set();
+  const items = [];
+
+  for (const token of state.config?.item_order || []) {
+    if (seen.has(token)) continue;
+    if (slotMap.has(token)) {
+      const slot = slotMap.get(token);
+      if (effectiveGroup(slot) === groupId) {
+        seen.add(token);
+        items.push({ kind: "slot", key: token, slot });
+      }
+    } else if (divMap.has(token)) {
+      const divider = divMap.get(token);
+      if (effectiveDividerGroup(divider) === groupId) {
+        seen.add(token);
+        items.push({ kind: "divider", key: token, divider });
+      }
+    }
+  }
+
+  for (const slot of slots.value) {
+    const token = slotToken(slot);
+    if (!seen.has(token) && effectiveGroup(slot) === groupId) {
+      seen.add(token);
+      items.push({ kind: "slot", key: token, slot });
+    }
+  }
+  for (const divider of rawDividers) {
+    if (!divider?.id) continue;
+    const token = dividerToken(divider);
+    if (!seen.has(token) && effectiveDividerGroup(divider) === groupId) {
+      seen.add(token);
+      items.push({ kind: "divider", key: token, divider });
+    }
+  }
+  return items;
+}
+
+const mainItems = computed(() => itemsForGroup("main"));
+const visibleCollections = computed(() =>
+  collections.value
+    .map((col) => {
+      const items = itemsForGroup(col.id);
+      const slotCount = items.filter((item) => item.kind === "slot").length;
+      return { ...col, items, slotCount };
+    })
+    .filter((col) => col.items.length > 0),
 );
+
 const title = computed(() => state.config?.display_title || "PocketNAI");
 const pageHost = computed(() => location.host);
 const outputNodeId = computed(() => state.config?.output_node_id || null);
@@ -200,6 +285,20 @@ function slotKey(slot) {
 
 function elementId(slot) {
   return `slot-${String(slot.node_id).replaceAll(/[^a-zA-Z0-9_-]/g, "-")}-${String(slot.field).replaceAll(/[^a-zA-Z0-9_-]/g, "-")}`;
+}
+
+function isRichSlot(slot) {
+  return RICH_SLOT_TYPES.has(slot?.type);
+}
+
+function groupNameForSlot(slot) {
+  const g = effectiveGroup(slot);
+  if (g === "main") return "主面板";
+  return collections.value.find((col) => col.id === g)?.title || DEFAULT_COLLECTION_TITLE;
+}
+
+function onCollectionToggle(collectionId, event) {
+  collectionOpen[collectionId] = Boolean(event?.target?.open);
 }
 
 function alignResolution(value, alignment) {
@@ -475,6 +574,32 @@ function mergeListValue(slot, incoming, previousRaw) {
   return merged;
 }
 
+function syncCollectionOpenState(config, reset) {
+  if (reset) {
+    for (const key of Object.keys(collectionOpen)) delete collectionOpen[key];
+    collectionDefaultCollapsed.clear();
+  }
+  const rawCols = Array.isArray(config?.collections) && config.collections.length
+    ? config.collections
+    : [{ id: DEFAULT_COLLECTION_ID, title: DEFAULT_COLLECTION_TITLE, collapsed: true }];
+  const activeIds = new Set();
+  for (const col of rawCols) {
+    const id = String(col.id);
+    const collapsed = col.collapsed !== false;
+    activeIds.add(id);
+    if (!(id in collectionOpen) || collectionDefaultCollapsed.get(id) !== collapsed) {
+      collectionOpen[id] = !collapsed;
+    }
+    collectionDefaultCollapsed.set(id, collapsed);
+  }
+  for (const id of Object.keys(collectionOpen)) {
+    if (!activeIds.has(id)) {
+      delete collectionOpen[id];
+      collectionDefaultCollapsed.delete(id);
+    }
+  }
+}
+
 function applyConfig(config, { reset = false } = {}) {
   const previousTypes = new Map((state.config?.slots || []).map((slot) => [slotKey(slot), slot.type]));
   const previousDefaults = new Map(
@@ -534,6 +659,7 @@ function applyConfig(config, { reset = false } = {}) {
     writeTimers.delete(key);
   }
 
+  syncCollectionOpenState(config, reset);
   state.config = config;
   state.hasTemplate = true;
   document.title = `${config.display_title || "PocketNAI"} · PocketNAI`;
@@ -554,6 +680,8 @@ function clearTemplate() {
   for (const timer of writeTimers.values()) clearTimeout(timer);
   writeTimers.clear();
   for (const key of Object.keys(values)) delete values[key];
+  for (const key of Object.keys(collectionOpen)) delete collectionOpen[key];
+  collectionDefaultCollapsed.clear();
   document.title = "PocketNAI";
 }
 
@@ -1246,7 +1374,7 @@ async function deliverDualChannelImage(rawImage, meta = null) {
       streamUrl,
     };
     setImage(completeImage, meta);
-  } catch (err) {
+  } catch {
     setImage({
       filename: rawImage.filename,
       subfolder: rawImage.subfolder || "",
@@ -1876,7 +2004,6 @@ onBeforeUnmount(() => {
   disposeGallery();
 });
 </script>
-
 <template>
   <div class="pocket-app">
     <div class="ambient ambient-one"></div>
@@ -1989,263 +2116,247 @@ onBeforeUnmount(() => {
           <span v-if="!hasOutput" class="template-warning">未设置主输出</span>
         </div>
 
-        <section v-for="slot in loraSlots" :key="slotKey(slot)" class="field-card panel lora-panel">
-          <div class="field-head">
-            <div class="field-heading">
-              <span class="field-glyph" aria-hidden="true">
-                <AppIcon name="bolt" :size="13" />
-              </span>
-              <label>{{ slotLabel(slot) }}</label>
-            </div>
-            <div class="field-actions">
-              <button
-                v-if="loraList(slot).length"
-                class="clear-button"
-                type="button"
-                title="清空全部 LoRA"
-                @click="clearLoras(slot)"
-              >
-                <AppIcon name="trash" :size="12" />
-                <span>清空</span>
-              </button>
-              <button class="mini-button" type="button" @click="openLoraPicker(slot)">
-                <AppIcon name="plus" :size="12" />
-                <span>添加 LoRA</span>
-              </button>
-            </div>
-          </div>
-          <ActiveLoraTray
-            :ref="(instance) => setLoraTrayRef(slotKey(slot), instance)"
-            :model-value="loraList(slot)"
-            @update:model-value="setValue(slotKey(slot), $event)"
-            @insert-prompt="handleInsertWord"
-          />
-        </section>
-
-        <section
-          v-for="slot in promptSlots"
-          :key="slotKey(slot)"
-          class="field-card panel"
-          :class="{ 'negative-card': slot.type === 'negative' }"
-        >
-          <div class="field-head">
-            <div class="field-heading">
-              <span class="field-glyph" aria-hidden="true">
-                <AppIcon :name="slot.type === 'negative' ? 'minus' : 'plus'" :size="13" />
-              </span>
-              <label :for="elementId(slot)">{{ slotLabel(slot) }}</label>
-            </div>
-            <span class="field-type">{{ typeLabel(slot.type) }}</span>
-          </div>
-          <PromptToolbar
-            :show-vault="state.integrations.prompt_vault"
-            @vault="openVaultForText(slot)"
-            @copy="copyPrompt(slot)"
-            @clear="clearPrompt(slot)"
-          />
-          <TagTextarea
-            :id="elementId(slot)"
-            :ref="(element) => setPromptRef(slotKey(slot), element)"
-            :model-value="String(values[slotKey(slot)] ?? '')"
-            :tags="tags"
-            :placeholder="placeholderFor(slot)"
-            :min-rows="slot.type === 'negative' ? 2 : 3"
-            @update:model-value="setValue(slotKey(slot), $event)"
-          />
-          <div class="field-foot">
-            <span>{{ String(values[slotKey(slot)] ?? "").length }} chars</span>
-            <span>{{ tags.length ? `${tags.length.toLocaleString()} tags` : tagStatusLabel }}</span>
-          </div>
-        </section>
-
-        <section v-for="slot in tileSlots" :key="slotKey(slot)" class="field-card panel">
-          <div class="field-head">
-            <div class="field-heading">
-              <span class="field-glyph" aria-hidden="true">
-                <AppIcon name="tiles" :size="13" />
-              </span>
-              <label>{{ slotLabel(slot) }}</label>
-            </div>
-            <div class="field-actions">
-              <button
-                v-if="tileValue(slot).length"
-                class="clear-button"
-                type="button"
-                title="清空全部预设磁贴"
-                @click="clearTiles(slot)"
-              >
-                <AppIcon name="trash" :size="12" />
-                <span>清空</span>
-              </button>
-              <button
-                v-if="state.integrations.prompt_vault"
-                class="mini-button"
-                type="button"
-                @click="openVaultForTiles(slot)"
-              >
-                <AppIcon name="book" :size="12" />
-                <span>预设库</span>
-              </button>
-            </div>
+        <template v-for="item in mainItems" :key="item.key">
+          <div
+            v-if="item.kind === 'divider'"
+            class="pocket-divider"
+            :class="{ 'has-label': Boolean(item.divider.label) }"
+            role="separator"
+          >
+            <span v-if="item.divider.label">{{ item.divider.label }}</span>
           </div>
 
-          <div v-if="tileValue(slot).length" class="tile-list">
-            <article
-              v-for="(tile, index) in tileValue(slot)"
-              :key="tile.instance_id || index"
-              class="vault-tile"
-              :class="{ muted: tile.enabled === false }"
-              :data-tile-index="index"
-            >
-              <button
-                class="tile-handle"
-                type="button"
-                aria-label="拖动排序"
-                @pointerdown="startTileDrag($event, slot, index)"
-                @pointermove="moveTileDrag"
-                @pointerup="endTileDrag"
-                @pointercancel="endTileDrag"
+          <section v-else-if="item.slot.type === 'lm_loras'" class="field-card panel lora-panel">
+            <div class="field-head">
+              <div class="field-heading">
+                <span class="field-glyph" aria-hidden="true">
+                  <AppIcon name="bolt" :size="13" />
+                </span>
+                <label>{{ slotLabel(item.slot) }}</label>
+              </div>
+              <div class="field-actions">
+                <button
+                  v-if="loraList(item.slot).length"
+                  class="clear-button"
+                  type="button"
+                  title="清空全部 LoRA"
+                  @click="clearLoras(item.slot)"
+                >
+                  <AppIcon name="trash" :size="12" />
+                  <span>清空</span>
+                </button>
+                <button class="mini-button" type="button" @click="openLoraPicker(item.slot)">
+                  <AppIcon name="plus" :size="12" />
+                  <span>添加 LoRA</span>
+                </button>
+              </div>
+            </div>
+            <ActiveLoraTray
+              :ref="(instance) => setLoraTrayRef(slotKey(item.slot), instance)"
+              :model-value="loraList(item.slot)"
+              @update:model-value="setValue(slotKey(item.slot), $event)"
+              @insert-prompt="handleInsertWord"
+            />
+          </section>
+
+          <section
+            v-else-if="item.slot.type === 'prompt' || item.slot.type === 'negative'"
+            class="field-card panel"
+            :class="{ 'negative-card': item.slot.type === 'negative' }"
+          >
+            <div class="field-head">
+              <div class="field-heading">
+                <span class="field-glyph" aria-hidden="true">
+                  <AppIcon :name="item.slot.type === 'negative' ? 'minus' : 'plus'" :size="13" />
+                </span>
+                <label :for="elementId(item.slot)">{{ slotLabel(item.slot) }}</label>
+              </div>
+              <span class="field-type">{{ typeLabel(item.slot.type) }}</span>
+            </div>
+            <PromptToolbar
+              :show-vault="state.integrations.prompt_vault"
+              @vault="openVaultForText(item.slot)"
+              @copy="copyPrompt(item.slot)"
+              @clear="clearPrompt(item.slot)"
+            />
+            <TagTextarea
+              :id="elementId(item.slot)"
+              :ref="(element) => setPromptRef(slotKey(item.slot), element)"
+              :model-value="String(values[slotKey(item.slot)] ?? '')"
+              :tags="tags"
+              :placeholder="placeholderFor(item.slot)"
+              :min-rows="item.slot.type === 'negative' ? 2 : 3"
+              @update:model-value="setValue(slotKey(item.slot), $event)"
+            />
+            <div class="field-foot">
+              <span>{{ String(values[slotKey(item.slot)] ?? "").length }} chars</span>
+              <span>{{ tags.length ? `${tags.length.toLocaleString()} tags` : tagStatusLabel }}</span>
+            </div>
+          </section>
+
+          <section v-else-if="item.slot.type === 'pv_tiles'" class="field-card panel">
+            <div class="field-head">
+              <div class="field-heading">
+                <span class="field-glyph" aria-hidden="true">
+                  <AppIcon name="tiles" :size="13" />
+                </span>
+                <label>{{ slotLabel(item.slot) }}</label>
+              </div>
+              <div class="field-actions">
+                <button
+                  v-if="tileValue(item.slot).length"
+                  class="clear-button"
+                  type="button"
+                  title="清空全部预设磁贴"
+                  @click="clearTiles(item.slot)"
+                >
+                  <AppIcon name="trash" :size="12" />
+                  <span>清空</span>
+                </button>
+                <button
+                  v-if="state.integrations.prompt_vault"
+                  class="mini-button"
+                  type="button"
+                  @click="openVaultForTiles(item.slot)"
+                >
+                  <AppIcon name="book" :size="12" />
+                  <span>预设库</span>
+                </button>
+              </div>
+            </div>
+
+            <div v-if="tileValue(item.slot).length" class="tile-list">
+              <article
+                v-for="(tile, index) in tileValue(item.slot)"
+                :key="tile.instance_id || index"
+                class="vault-tile"
+                :class="{ muted: tile.enabled === false }"
+                :data-tile-index="index"
               >
-                <AppIcon name="drag" :size="14" />
-              </button>
-              <div class="tile-main">
-                <div class="tile-head">
-                  <strong>{{ tile.title || tile.prompt }}</strong>
-                  <button class="tile-remove" type="button" aria-label="移除磁贴" @click="removeTile(slot, index)">
-                    <AppIcon name="close" :size="12" />
-                  </button>
-                </div>
-                <p class="tile-prompt">{{ tile.prompt }}</p>
-                <div class="tile-controls">
-                  <button
-                    class="lora-switch"
-                    :class="{ on: tile.enabled !== false }"
-                    type="button"
-                    @click="toggleTile(slot, index)"
-                  >
-                    <AppIcon name="power" :size="12" />
-                    <span>{{ tile.enabled === false ? "已静音" : "已启用" }}</span>
-                  </button>
-                  <div class="tile-weight">
-                    <button class="step-button" type="button" @click="nudgeTile(slot, index, -TILE_WEIGHT_STEP)">
-                      −
-                    </button>
-                    <span>{{ formatWeightValue(tile.weight) }}</span>
-                    <button class="step-button" type="button" @click="nudgeTile(slot, index, TILE_WEIGHT_STEP)">
-                      +
+                <button
+                  class="tile-handle"
+                  type="button"
+                  aria-label="拖动排序"
+                  @pointerdown="startTileDrag($event, item.slot, index)"
+                  @pointermove="moveTileDrag"
+                  @pointerup="endTileDrag"
+                  @pointercancel="endTileDrag"
+                >
+                  <AppIcon name="drag" :size="14" />
+                </button>
+                <div class="tile-main">
+                  <div class="tile-head">
+                    <strong>{{ tile.title || tile.prompt }}</strong>
+                    <button class="tile-remove" type="button" aria-label="移除磁贴" @click="removeTile(item.slot, index)">
+                      <AppIcon name="close" :size="12" />
                     </button>
                   </div>
+                  <p class="tile-prompt">{{ tile.prompt }}</p>
+                  <div class="tile-controls">
+                    <button
+                      class="lora-switch"
+                      :class="{ on: tile.enabled !== false }"
+                      type="button"
+                      @click="toggleTile(item.slot, index)"
+                    >
+                      <AppIcon name="power" :size="12" />
+                      <span>{{ tile.enabled === false ? "已静音" : "已启用" }}</span>
+                    </button>
+                    <div class="tile-weight">
+                      <button class="step-button" type="button" @click="nudgeTile(item.slot, index, -TILE_WEIGHT_STEP)">
+                        −
+                      </button>
+                      <span>{{ formatWeightValue(tile.weight) }}</span>
+                      <button class="step-button" type="button" @click="nudgeTile(item.slot, index, TILE_WEIGHT_STEP)">
+                        +
+                      </button>
+                    </div>
+                  </div>
                 </div>
-              </div>
-            </article>
-          </div>
-          <p v-else class="tray-empty">
-            还没有磁贴。点右上角「预设库」挑几条加进来，这里的顺序就是拼进提示词的顺序。
-          </p>
-        </section>
+              </article>
+            </div>
+            <p v-else class="tray-empty">
+              还没有磁贴。点右上角「预设库」挑几条加进来，这里的顺序就是拼进提示词的顺序。
+            </p>
+          </section>
 
-        <section v-if="!promptSlots.length" class="no-slots panel">
-          <span class="field-glyph">
-            <AppIcon name="diamond" :size="14" />
-          </span>
-          <div>
-            <h3>这个模板没有提示词槽位</h3>
-            <p>仍然可以直接生成，参数会沿用工作流里的默认值。</p>
-          </div>
-        </section>
-
-        <details
-          v-if="advancedSlots.length"
-          class="advanced-panel panel"
-          :open="state.advancedOpen"
-          @toggle="state.advancedOpen = $event.target.open"
-        >
-          <summary>
-            <span class="summary-left">
-              <AppIcon name="sliders" :size="15" />
-              高级参数
-              <span class="count-chip">{{ advancedSlots.length }}</span>
-            </span>
-            <AppIcon class="chevron" name="chevronDown" :size="15" />
-          </summary>
-
-          <div class="advanced-body">
-            <div v-for="slot in advancedSlots" :key="slotKey(slot)" class="param-row">
+          <section v-else class="field-card panel main-param-card">
+            <div class="param-row">
               <div class="param-head">
-                <label :for="elementId(slot)">{{ slotLabel(slot) }}</label>
-                <span>{{ typeLabel(slot.type) }}</span>
+                <label :for="elementId(item.slot)">{{ slotLabel(item.slot) }}</label>
+                <span>{{ typeLabel(item.slot.type) }}</span>
               </div>
 
-              <div v-if="slot.type === 'seed'" class="seed-row">
+              <div v-if="item.slot.type === 'seed'" class="seed-row">
                 <input
-                  :id="elementId(slot)"
+                  :id="elementId(item.slot)"
                   class="number-input"
                   type="number"
                   inputmode="numeric"
                   step="1"
                   :min="-1"
                   :max="MAX_SEED"
-                  :value="values[slotKey(slot)]"
-                  @input="onNumberInput(slot, $event)"
-                  @blur="onNumberBlur(slot)"
+                  :value="values[slotKey(item.slot)]"
+                  @input="onNumberInput(item.slot, $event)"
+                  @blur="onNumberBlur(item.slot)"
                 />
-                <button class="dice-button" type="button" title="随机种子" aria-label="随机种子" @click="randomizeSeed(slot)">
+                <button class="dice-button" type="button" title="随机种子" aria-label="随机种子" @click="randomizeSeed(item.slot)">
                   <AppIcon name="dice" :size="18" />
                 </button>
               </div>
-              <p v-if="slot.type === 'seed'" class="param-hint">-1 时由服务端在入队前随机化</p>
+              <p v-if="item.slot.type === 'seed'" class="param-hint">-1 时由服务端在入队前随机化</p>
 
-              <template v-else-if="slot.type === 'slider'">
+              <template v-else-if="item.slot.type === 'slider'">
                 <div class="range-row">
                   <input
-                    :id="elementId(slot)"
+                    :id="elementId(item.slot)"
                     class="range-input"
                     type="range"
-                    :min="slot.min ?? 0"
-                    :max="slot.max ?? 100"
-                    :step="stepFor(slot)"
-                    :value="numberValue(slot)"
-                    @input="onRangeInput(slot, $event)"
+                    :min="item.slot.min ?? 0"
+                    :max="item.slot.max ?? 100"
+                    :step="stepFor(item.slot)"
+                    :value="numberValue(item.slot)"
+                    @input="onRangeInput(item.slot, $event)"
                   />
                   <input
                     class="range-number"
                     type="number"
                     inputmode="decimal"
-                    :min="slot.min ?? 0"
-                    :max="slot.max ?? 100"
-                    :step="stepFor(slot)"
-                    :value="values[slotKey(slot)]"
-                    @input="onNumberInput(slot, $event)"
-                    @blur="onNumberBlur(slot)"
+                    :min="item.slot.min ?? 0"
+                    :max="item.slot.max ?? 100"
+                    :step="stepFor(item.slot)"
+                    :value="values[slotKey(item.slot)]"
+                    @input="onNumberInput(item.slot, $event)"
+                    @blur="onNumberBlur(item.slot)"
                   />
                 </div>
                 <div class="range-scale">
-                  <span>{{ slot.min ?? 0 }}</span>
-                  <span>{{ slot.max ?? 100 }}</span>
+                  <span>{{ item.slot.min ?? 0 }}</span>
+                  <span>{{ item.slot.max ?? 100 }}</span>
                 </div>
               </template>
 
-              <div v-else-if="slot.type === 'toggle'" class="toggle-row">
-                <span class="toggle-copy">{{ values[slotKey(slot)] ? "开启" : "关闭" }}</span>
+              <div v-else-if="item.slot.type === 'toggle'" class="toggle-row">
+                <span class="toggle-copy">{{ values[slotKey(item.slot)] ? "开启" : "关闭" }}</span>
                 <label class="switch">
                   <input
-                    :id="elementId(slot)"
+                    :id="elementId(item.slot)"
                     type="checkbox"
-                    :checked="Boolean(values[slotKey(slot)])"
-                    @change="onToggle(slot, $event)"
+                    :checked="Boolean(values[slotKey(item.slot)])"
+                    @change="onToggle(item.slot, $event)"
                   />
                   <span class="switch-track"></span>
                 </label>
               </div>
 
-              <template v-else-if="slot.type === 'resolution'">
+              <template v-else-if="item.slot.type === 'resolution'">
                 <select
-                  :id="elementId(slot)"
+                  :id="elementId(item.slot)"
                   class="combo-input"
-                  :value="resolutionValue(slot).presetId || 'custom'"
-                  @change="onResolutionPreset(slot, $event)"
+                  :value="resolutionValue(item.slot).presetId || 'custom'"
+                  @change="onResolutionPreset(item.slot, $event)"
                 >
-                  <optgroup v-for="group in resolutionGroups(slot)" :key="group.key" :label="group.label">
+                  <optgroup v-for="group in resolutionGroups(item.slot)" :key="group.key" :label="group.label">
                     <option v-for="preset in group.items" :key="preset.id" :value="preset.id">
                       {{ preset.name }}
                     </option>
@@ -2261,10 +2372,10 @@ onBeforeUnmount(() => {
                       inputmode="numeric"
                       :min="RESOLUTION_MIN"
                       :max="RESOLUTION_MAX"
-                      :step="resolutionValue(slot).alignment"
-                      :value="resolutionValue(slot).width"
+                      :step="resolutionValue(item.slot).alignment"
+                      :value="resolutionValue(item.slot).width"
                       aria-label="宽度"
-                      @change="onResolutionSize(slot, 'width', $event)"
+                      @change="onResolutionSize(item.slot, 'width', $event)"
                     />
                   </label>
                   <span class="resolution-size-times" aria-hidden="true">×</span>
@@ -2276,56 +2387,404 @@ onBeforeUnmount(() => {
                       inputmode="numeric"
                       :min="RESOLUTION_MIN"
                       :max="RESOLUTION_MAX"
-                      :step="resolutionValue(slot).alignment"
-                      :value="resolutionValue(slot).height"
+                      :step="resolutionValue(item.slot).alignment"
+                      :value="resolutionValue(item.slot).height"
                       aria-label="高度"
-                      @change="onResolutionSize(slot, 'height', $event)"
+                      @change="onResolutionSize(item.slot, 'height', $event)"
                     />
                   </label>
                 </div>
                 <p class="param-hint">
-                  宽高按 {{ resolutionValue(slot).alignment }} px 对齐，匹配预设时会自动回填。
+                  宽高按 {{ resolutionValue(item.slot).alignment }} px 对齐，匹配预设时会自动回填。
                 </p>
               </template>
 
               <select
-                v-else-if="slot.type === 'combo'"
-                :id="elementId(slot)"
+                v-else-if="item.slot.type === 'combo'"
+                :id="elementId(item.slot)"
                 class="combo-input"
-                :value="values[slotKey(slot)]"
-                @change="onCombo(slot, $event)"
+                :value="values[slotKey(item.slot)]"
+                @change="onCombo(item.slot, $event)"
               >
-                <option v-for="option in slot.options || []" :key="String(option)" :value="option">
+                <option v-for="option in item.slot.options || []" :key="String(option)" :value="option">
                   {{ option }}
                 </option>
-                <option v-if="!(slot.options || []).some((option) => String(option) === String(values[slotKey(slot)]))" :value="values[slotKey(slot)]">
-                  {{ values[slotKey(slot)] }}
+                <option v-if="!(item.slot.options || []).some((option) => String(option) === String(values[slotKey(item.slot)]))" :value="values[slotKey(item.slot)]">
+                  {{ values[slotKey(item.slot)] }}
                 </option>
               </select>
 
               <input
-                v-else-if="slot.type === 'number'"
-                :id="elementId(slot)"
+                v-else-if="item.slot.type === 'number'"
+                :id="elementId(item.slot)"
                 class="number-input"
                 type="number"
                 inputmode="decimal"
-                :step="slot.step ?? 'any'"
-                :min="slot.min"
-                :max="slot.max"
-                :value="values[slotKey(slot)]"
-                @input="onNumberInput(slot, $event)"
-                @blur="onNumberBlur(slot)"
+                :step="item.slot.step ?? 'any'"
+                :min="item.slot.min"
+                :max="item.slot.max"
+                :value="values[slotKey(item.slot)]"
+                @input="onNumberInput(item.slot, $event)"
+                @blur="onNumberBlur(item.slot)"
               />
 
               <input
                 v-else
-                :id="elementId(slot)"
+                :id="elementId(item.slot)"
                 class="text-input"
                 type="text"
-                :value="values[slotKey(slot)]"
-                @input="setValue(slotKey(slot), $event.target.value)"
+                :value="values[slotKey(item.slot)]"
+                @input="setValue(slotKey(item.slot), $event.target.value)"
               />
             </div>
+          </section>
+        </template>
+
+        <section v-if="!slots.length" class="no-slots panel">
+          <span class="field-glyph">
+            <AppIcon name="diamond" :size="14" />
+          </span>
+          <div>
+            <h3>这个模板没有绑定槽位</h3>
+            <p>仍然可以直接生成，参数会沿用工作流里的默认值。</p>
+          </div>
+        </section>
+
+        <details
+          v-for="col in visibleCollections"
+          :key="col.id"
+          class="advanced-panel panel"
+          :open="Boolean(collectionOpen[col.id])"
+          @toggle="onCollectionToggle(col.id, $event)"
+        >
+          <summary>
+            <span class="summary-left">
+              <AppIcon name="sliders" :size="15" />
+              {{ col.title }}
+              <span class="count-chip">{{ col.slotCount }}</span>
+            </span>
+            <AppIcon class="chevron" name="chevronDown" :size="15" />
+          </summary>
+
+          <div class="advanced-body">
+            <template v-for="item in col.items" :key="item.key">
+              <div
+                v-if="item.kind === 'divider'"
+                class="pocket-divider in-collection"
+                :class="{ 'has-label': Boolean(item.divider.label) }"
+                role="separator"
+              >
+                <span v-if="item.divider.label">{{ item.divider.label }}</span>
+              </div>
+
+              <div v-else-if="isRichSlot(item.slot)" class="collection-rich-slot">
+                <template v-if="item.slot.type === 'lm_loras'">
+                  <div class="field-head">
+                    <div class="field-heading">
+                      <span class="field-glyph" aria-hidden="true">
+                        <AppIcon name="bolt" :size="13" />
+                      </span>
+                      <label>{{ slotLabel(item.slot) }}</label>
+                    </div>
+                    <div class="field-actions">
+                      <button
+                        v-if="loraList(item.slot).length"
+                        class="clear-button"
+                        type="button"
+                        title="清空全部 LoRA"
+                        @click="clearLoras(item.slot)"
+                      >
+                        <AppIcon name="trash" :size="12" />
+                        <span>清空</span>
+                      </button>
+                      <button class="mini-button" type="button" @click="openLoraPicker(item.slot)">
+                        <AppIcon name="plus" :size="12" />
+                        <span>添加 LoRA</span>
+                      </button>
+                    </div>
+                  </div>
+                  <ActiveLoraTray
+                    :ref="(instance) => setLoraTrayRef(slotKey(item.slot), instance)"
+                    :model-value="loraList(item.slot)"
+                    @update:model-value="setValue(slotKey(item.slot), $event)"
+                    @insert-prompt="handleInsertWord"
+                  />
+                </template>
+
+                <template v-else-if="item.slot.type === 'prompt' || item.slot.type === 'negative'">
+                  <div class="field-head" :class="{ 'negative-card': item.slot.type === 'negative' }">
+                    <div class="field-heading">
+                      <span class="field-glyph" aria-hidden="true">
+                        <AppIcon :name="item.slot.type === 'negative' ? 'minus' : 'plus'" :size="13" />
+                      </span>
+                      <label :for="elementId(item.slot)">{{ slotLabel(item.slot) }}</label>
+                    </div>
+                    <span class="field-type">{{ typeLabel(item.slot.type) }}</span>
+                  </div>
+                  <PromptToolbar
+                    :show-vault="state.integrations.prompt_vault"
+                    @vault="openVaultForText(item.slot)"
+                    @copy="copyPrompt(item.slot)"
+                    @clear="clearPrompt(item.slot)"
+                  />
+                  <TagTextarea
+                    :id="elementId(item.slot)"
+                    :ref="(element) => setPromptRef(slotKey(item.slot), element)"
+                    :model-value="String(values[slotKey(item.slot)] ?? '')"
+                    :tags="tags"
+                    :placeholder="placeholderFor(item.slot)"
+                    :min-rows="item.slot.type === 'negative' ? 2 : 3"
+                    @update:model-value="setValue(slotKey(item.slot), $event)"
+                  />
+                  <div class="field-foot">
+                    <span>{{ String(values[slotKey(item.slot)] ?? "").length }} chars</span>
+                    <span>{{ tags.length ? `${tags.length.toLocaleString()} tags` : tagStatusLabel }}</span>
+                  </div>
+                </template>
+
+                <template v-else-if="item.slot.type === 'pv_tiles'">
+                  <div class="field-head">
+                    <div class="field-heading">
+                      <span class="field-glyph" aria-hidden="true">
+                        <AppIcon name="tiles" :size="13" />
+                      </span>
+                      <label>{{ slotLabel(item.slot) }}</label>
+                    </div>
+                    <div class="field-actions">
+                      <button
+                        v-if="tileValue(item.slot).length"
+                        class="clear-button"
+                        type="button"
+                        title="清空全部预设磁贴"
+                        @click="clearTiles(item.slot)"
+                      >
+                        <AppIcon name="trash" :size="12" />
+                        <span>清空</span>
+                      </button>
+                      <button
+                        v-if="state.integrations.prompt_vault"
+                        class="mini-button"
+                        type="button"
+                        @click="openVaultForTiles(item.slot)"
+                      >
+                        <AppIcon name="book" :size="12" />
+                        <span>预设库</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div v-if="tileValue(item.slot).length" class="tile-list">
+                    <article
+                      v-for="(tile, index) in tileValue(item.slot)"
+                      :key="tile.instance_id || index"
+                      class="vault-tile"
+                      :class="{ muted: tile.enabled === false }"
+                      :data-tile-index="index"
+                    >
+                      <button
+                        class="tile-handle"
+                        type="button"
+                        aria-label="拖动排序"
+                        @pointerdown="startTileDrag($event, item.slot, index)"
+                        @pointermove="moveTileDrag"
+                        @pointerup="endTileDrag"
+                        @pointercancel="endTileDrag"
+                      >
+                        <AppIcon name="drag" :size="14" />
+                      </button>
+                      <div class="tile-main">
+                        <div class="tile-head">
+                          <strong>{{ tile.title || tile.prompt }}</strong>
+                          <button class="tile-remove" type="button" aria-label="移除磁贴" @click="removeTile(item.slot, index)">
+                            <AppIcon name="close" :size="12" />
+                          </button>
+                        </div>
+                        <p class="tile-prompt">{{ tile.prompt }}</p>
+                        <div class="tile-controls">
+                          <button
+                            class="lora-switch"
+                            :class="{ on: tile.enabled !== false }"
+                            type="button"
+                            @click="toggleTile(item.slot, index)"
+                          >
+                            <AppIcon name="power" :size="12" />
+                            <span>{{ tile.enabled === false ? "已静音" : "已启用" }}</span>
+                          </button>
+                          <div class="tile-weight">
+                            <button class="step-button" type="button" @click="nudgeTile(item.slot, index, -TILE_WEIGHT_STEP)">
+                              −
+                            </button>
+                            <span>{{ formatWeightValue(tile.weight) }}</span>
+                            <button class="step-button" type="button" @click="nudgeTile(item.slot, index, TILE_WEIGHT_STEP)">
+                              +
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </article>
+                  </div>
+                  <p v-else class="tray-empty">
+                    还没有磁贴。点右上角「预设库」挑几条加进来，这里的顺序就是拼进提示词的顺序。
+                  </p>
+                </template>
+              </div>
+
+              <div v-else class="param-row">
+                <div class="param-head">
+                  <label :for="elementId(item.slot)">{{ slotLabel(item.slot) }}</label>
+                  <span>{{ typeLabel(item.slot.type) }}</span>
+                </div>
+
+                <div v-if="item.slot.type === 'seed'" class="seed-row">
+                  <input
+                    :id="elementId(item.slot)"
+                    class="number-input"
+                    type="number"
+                    inputmode="numeric"
+                    step="1"
+                    :min="-1"
+                    :max="MAX_SEED"
+                    :value="values[slotKey(item.slot)]"
+                    @input="onNumberInput(item.slot, $event)"
+                    @blur="onNumberBlur(item.slot)"
+                  />
+                  <button class="dice-button" type="button" title="随机种子" aria-label="随机种子" @click="randomizeSeed(item.slot)">
+                    <AppIcon name="dice" :size="18" />
+                  </button>
+                </div>
+                <p v-if="item.slot.type === 'seed'" class="param-hint">-1 时由服务端在入队前随机化</p>
+
+                <template v-else-if="item.slot.type === 'slider'">
+                  <div class="range-row">
+                    <input
+                      :id="elementId(item.slot)"
+                      class="range-input"
+                      type="range"
+                      :min="item.slot.min ?? 0"
+                      :max="item.slot.max ?? 100"
+                      :step="stepFor(item.slot)"
+                      :value="numberValue(item.slot)"
+                      @input="onRangeInput(item.slot, $event)"
+                    />
+                    <input
+                      class="range-number"
+                      type="number"
+                      inputmode="decimal"
+                      :min="item.slot.min ?? 0"
+                      :max="item.slot.max ?? 100"
+                      :step="stepFor(item.slot)"
+                      :value="values[slotKey(item.slot)]"
+                      @input="onNumberInput(item.slot, $event)"
+                      @blur="onNumberBlur(item.slot)"
+                    />
+                  </div>
+                  <div class="range-scale">
+                    <span>{{ item.slot.min ?? 0 }}</span>
+                    <span>{{ item.slot.max ?? 100 }}</span>
+                  </div>
+                </template>
+
+                <div v-else-if="item.slot.type === 'toggle'" class="toggle-row">
+                  <span class="toggle-copy">{{ values[slotKey(item.slot)] ? "开启" : "关闭" }}</span>
+                  <label class="switch">
+                    <input
+                      :id="elementId(item.slot)"
+                      type="checkbox"
+                      :checked="Boolean(values[slotKey(item.slot)])"
+                      @change="onToggle(item.slot, $event)"
+                    />
+                    <span class="switch-track"></span>
+                  </label>
+                </div>
+
+                <template v-else-if="item.slot.type === 'resolution'">
+                  <select
+                    :id="elementId(item.slot)"
+                    class="combo-input"
+                    :value="resolutionValue(item.slot).presetId || 'custom'"
+                    @change="onResolutionPreset(item.slot, $event)"
+                  >
+                    <optgroup v-for="group in resolutionGroups(item.slot)" :key="group.key" :label="group.label">
+                      <option v-for="preset in group.items" :key="preset.id" :value="preset.id">
+                        {{ preset.name }}
+                      </option>
+                    </optgroup>
+                    <option value="custom">自定义</option>
+                  </select>
+                  <div class="resolution-size">
+                    <label class="resolution-size-field">
+                      <span aria-hidden="true">W</span>
+                      <input
+                        class="number-input"
+                        type="number"
+                        inputmode="numeric"
+                        :min="RESOLUTION_MIN"
+                        :max="RESOLUTION_MAX"
+                        :step="resolutionValue(item.slot).alignment"
+                        :value="resolutionValue(item.slot).width"
+                        aria-label="宽度"
+                        @change="onResolutionSize(item.slot, 'width', $event)"
+                      />
+                    </label>
+                    <span class="resolution-size-times" aria-hidden="true">×</span>
+                    <label class="resolution-size-field">
+                      <span aria-hidden="true">H</span>
+                      <input
+                        class="number-input"
+                        type="number"
+                        inputmode="numeric"
+                        :min="RESOLUTION_MIN"
+                        :max="RESOLUTION_MAX"
+                        :step="resolutionValue(item.slot).alignment"
+                        :value="resolutionValue(item.slot).height"
+                        aria-label="高度"
+                        @change="onResolutionSize(item.slot, 'height', $event)"
+                      />
+                    </label>
+                  </div>
+                  <p class="param-hint">
+                    宽高按 {{ resolutionValue(item.slot).alignment }} px 对齐，匹配预设时会自动回填。
+                  </p>
+                </template>
+
+                <select
+                  v-else-if="item.slot.type === 'combo'"
+                  :id="elementId(item.slot)"
+                  class="combo-input"
+                  :value="values[slotKey(item.slot)]"
+                  @change="onCombo(item.slot, $event)"
+                >
+                  <option v-for="option in item.slot.options || []" :key="String(option)" :value="option">
+                    {{ option }}
+                  </option>
+                  <option v-if="!(item.slot.options || []).some((option) => String(option) === String(values[slotKey(item.slot)]))" :value="values[slotKey(item.slot)]">
+                    {{ values[slotKey(item.slot)] }}
+                  </option>
+                </select>
+
+                <input
+                  v-else-if="item.slot.type === 'number'"
+                  :id="elementId(item.slot)"
+                  class="number-input"
+                  type="number"
+                  inputmode="decimal"
+                  :step="item.slot.step ?? 'any'"
+                  :min="item.slot.min"
+                  :max="item.slot.max"
+                  :value="values[slotKey(item.slot)]"
+                  @input="onNumberInput(item.slot, $event)"
+                  @blur="onNumberBlur(item.slot)"
+                />
+
+                <input
+                  v-else
+                  :id="elementId(item.slot)"
+                  class="text-input"
+                  type="text"
+                  :value="values[slotKey(item.slot)]"
+                  @input="setValue(slotKey(item.slot), $event.target.value)"
+                />
+              </div>
+            </template>
           </div>
         </details>
 
@@ -2436,7 +2895,7 @@ onBeforeUnmount(() => {
         </section>
 
         <footer class="app-footer">
-          <span>PocketNAI v2.1</span>
+          <span>PocketNAI v2.2</span>
           <span class="footer-sep">/</span>
           <span>{{ tagStatusLabel }}</span>
           <a href="/" target="_blank" rel="noopener">ComfyUI</a>
@@ -2533,7 +2992,7 @@ onBeforeUnmount(() => {
               <li v-for="slot in slots" :key="slotKey(slot)">
                 <span class="slot-type">{{ typeLabel(slot.type) }}</span>
                 <span class="slot-label">{{ slotLabel(slot) }}</span>
-                <span class="slot-node">{{ slot.node_title || `#${slot.node_id}` }}</span>
+                <span class="slot-node">{{ groupNameForSlot(slot) }}</span>
               </li>
             </ul>
             <p v-else class="drawer-muted">还没有槽位，请在 PC 端节点右键菜单中添加。</p>

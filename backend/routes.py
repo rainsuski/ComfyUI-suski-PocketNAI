@@ -35,11 +35,14 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 DIST_DIR = PLUGIN_ROOT / "dist"
 WORKFLOWS_DIR = PLUGIN_ROOT / "saved_workflows"
 ACTIVE_META_FILE = WORKFLOWS_DIR / "_active.json"
-CONFIG_VERSION = "2.1.0"
+CONFIG_VERSION = "2.2.0"
 MAX_SEED = 1125899906842624
 MAX_SLOT_TARGETS = 64
 MAX_TRIGGER_WORDS = 16
 WORKFLOW_ID_MAX_LENGTH = 80
+DEFAULT_COLLECTION_ID = "advanced"
+DEFAULT_COLLECTION_TITLE = "高级参数"
+MAIN_GROUP_TYPES = {"prompt", "negative", "lm_loras", "pv_tiles"}
 
 PREVIEW_EXTS = (
     ".preview.png",
@@ -399,7 +402,106 @@ def _is_link(value) -> bool:
     )
 
 
-def _clean_slot(raw: dict) -> dict:
+def _slot_token(node_id: str, field: str) -> str:
+    return f"slot:{node_id}::{field}"
+
+
+def _divider_token(divider_id: str) -> str:
+    return f"divider:{divider_id}"
+
+
+def _clean_collections(raw_collections) -> list:
+    collections = []
+    seen = set()
+    if isinstance(raw_collections, list):
+        for raw in raw_collections[:64]:
+            if not isinstance(raw, dict):
+                continue
+            cid = str(raw.get("id") or "").strip()[:64]
+            if not cid or cid == "main" or cid in seen:
+                continue
+            seen.add(cid)
+            title = str(raw.get("title") or "").strip()[:60] or "未命名集合"
+            try:
+                collapsed = _as_bool(
+                    raw.get("collapsed", True), f"集合 {title} 的 collapsed"
+                )
+            except ValueError:
+                collapsed = True
+            collections.append(
+                {
+                    "id": cid,
+                    "title": title,
+                    "collapsed": collapsed,
+                }
+            )
+    if not collections:
+        collections.append(
+            {
+                "id": DEFAULT_COLLECTION_ID,
+                "title": DEFAULT_COLLECTION_TITLE,
+                "collapsed": True,
+            }
+        )
+    return collections
+
+
+def _resolve_group(
+    raw_group, slot_type: str | None, valid_cids: set, default_cid: str
+) -> str:
+    group = str(raw_group or "").strip()
+    if group == "main" or group in valid_cids:
+        return group
+    if slot_type in MAIN_GROUP_TYPES:
+        return "main"
+    return default_cid
+
+
+def _clean_dividers(raw_dividers, valid_cids: set, default_cid: str) -> list:
+    if not isinstance(raw_dividers, list):
+        return []
+    dividers = []
+    seen = set()
+    for raw in raw_dividers[:128]:
+        if not isinstance(raw, dict):
+            continue
+        did = str(raw.get("id") or "").strip()[:64] or f"div_{uuid.uuid4().hex[:8]}"
+        if did in seen:
+            continue
+        seen.add(did)
+        group = _resolve_group(raw.get("group"), None, valid_cids, default_cid)
+        label = str(raw.get("label") or "").strip()[:80]
+        dividers.append(
+            {
+                "id": did,
+                "group": group,
+                "label": label,
+            }
+        )
+    return dividers
+
+
+def _clean_item_order(raw_order, slots: list, dividers: list) -> list:
+    slot_tokens = [_slot_token(slot["node_id"], slot["field"]) for slot in slots]
+    divider_tokens = [_divider_token(div["id"]) for div in dividers]
+    valid_tokens = set(slot_tokens) | set(divider_tokens)
+
+    ordered = []
+    seen = set()
+    if isinstance(raw_order, list):
+        for raw in raw_order:
+            token = str(raw or "").strip()
+            if token in valid_tokens and token not in seen:
+                seen.add(token)
+                ordered.append(token)
+    for token in slot_tokens + divider_tokens:
+        if token not in seen:
+            seen.add(token)
+            ordered.append(token)
+    return ordered
+
+
+def _clean_slot(raw: dict, valid_cids: set, default_cid: str) -> dict:
     node_id = str(raw.get("node_id", "")).strip()
     field = str(raw.get("field", "")).strip()
     if not node_id or not field:
@@ -419,8 +521,9 @@ def _clean_slot(raw: dict) -> dict:
     slot = {
         "node_id": node_id,
         "field": field,
-        "label": str(raw.get("label") or field),
+        "label": str(raw.get("label") or field)[:120],
         "type": slot_type,
+        "group": _resolve_group(raw.get("group"), slot_type, valid_cids, default_cid),
         "default_val": copy.deepcopy(raw.get("default_val")),
     }
     if raw.get("node_title"):
@@ -469,23 +572,33 @@ def _clean_config(raw: dict) -> dict:
     if not isinstance(slots, list):
         raise ValueError("pocket_config.slots 必须是数组")
 
+    collections = _clean_collections(raw.get("collections"))
+    valid_cids = {c["id"] for c in collections}
+    default_cid = collections[0]["id"]
+
     cleaned_slots = []
     seen = set()
     for raw_slot in slots:
         if not isinstance(raw_slot, dict):
             continue
-        slot = _clean_slot(raw_slot)
+        slot = _clean_slot(raw_slot, valid_cids, default_cid)
         key = (slot["node_id"], slot["field"])
         if key in seen:
             continue
         seen.add(key)
         cleaned_slots.append(slot)
 
+    dividers = _clean_dividers(raw.get("dividers"), valid_cids, default_cid)
+    item_order = _clean_item_order(raw.get("item_order"), cleaned_slots, dividers)
+
     config = {
         "version": CONFIG_VERSION,
         "display_title": str(raw.get("display_title") or "ComfyUI 工作流")[:120],
         "output_node_id": None,
+        "collections": collections,
         "slots": cleaned_slots,
+        "dividers": dividers,
+        "item_order": item_order,
     }
     output_node_id = raw.get("output_node_id")
     if output_node_id is not None and str(output_node_id).strip():
@@ -493,6 +606,50 @@ def _clean_config(raw: dict) -> dict:
     if raw.get("output_node_title"):
         config["output_node_title"] = str(raw["output_node_title"])[:120]
     return config
+
+
+def _merge_existing_layout(existing_config: dict, incoming_config: dict) -> dict:
+    collections = copy.deepcopy(
+        existing_config.get("collections") or incoming_config["collections"]
+    )
+    valid_cids = {c["id"] for c in collections if isinstance(c, dict) and c.get("id")}
+    default_cid = collections[0]["id"] if collections else DEFAULT_COLLECTION_ID
+
+    existing_slots = {
+        (slot["node_id"], slot["field"]): slot
+        for slot in existing_config.get("slots", [])
+        if isinstance(slot, dict)
+    }
+    merged_slots = []
+    for raw_slot in incoming_config.get("slots", []):
+        slot = copy.deepcopy(raw_slot)
+        prev = existing_slots.get((slot["node_id"], slot["field"]))
+        if prev:
+            if prev.get("label"):
+                slot["label"] = prev["label"]
+            prev_group = prev.get("group")
+            if prev_group == "main" or prev_group in valid_cids:
+                slot["group"] = prev_group
+        else:
+            slot["group"] = (
+                "main" if slot.get("type") in MAIN_GROUP_TYPES else default_cid
+            )
+        merged_slots.append(slot)
+
+    merged_raw = {
+        "display_title": incoming_config.get("display_title"),
+        "output_node_id": incoming_config.get("output_node_id"),
+        "output_node_title": incoming_config.get("output_node_title"),
+        "collections": collections,
+        "slots": merged_slots,
+        "dividers": copy.deepcopy(existing_config.get("dividers", [])),
+        "item_order": copy.deepcopy(existing_config.get("item_order", [])),
+    }
+    # 按新槽位集合和原有顺序重整 item_order，确保新增槽位按默认归属进入对应集合末尾
+    cleaned = _clean_config(merged_raw)
+    if valid_cids and default_cid:
+        return cleaned
+    return cleaned
 
 
 def _coerce_value(slot: dict, value):
@@ -741,6 +898,29 @@ class WorkflowStore:
         return WORKFLOWS_DIR / f"{file_id}.json"
 
     @classmethod
+    def _find_target(cls, file_id: str) -> Path | None:
+        raw_id = str(file_id or "").strip()
+        candidates = []
+        if (
+            raw_id
+            and not raw_id.startswith(".")
+            and not re.search(r'[\\/*?:"<>|]', raw_id)
+        ):
+            candidates.append(raw_id)
+        normalized_id = cls._safe_id(raw_id)
+        if normalized_id not in candidates:
+            candidates.append(normalized_id)
+
+        return next(
+            (
+                cls._path(candidate)
+                for candidate in candidates
+                if cls._path(candidate).is_file()
+            ),
+            None,
+        )
+
+    @classmethod
     def save(cls, title: str, api_prompt: dict, config: dict, updated_at: str) -> str:
         file_id = cls._safe_id(title)
         payload = {
@@ -799,27 +979,8 @@ class WorkflowStore:
             _write_json_atomic(ACTIVE_META_FILE, {"active_id": str(file_id)})
 
     @classmethod
-    def load(cls, file_id: str) -> dict:
-        raw_id = str(file_id or "").strip()
-        candidates = []
-        if (
-            raw_id
-            and not raw_id.startswith(".")
-            and not re.search(r'[\\/*?:"<>|]', raw_id)
-        ):
-            candidates.append(raw_id)
-        normalized_id = cls._safe_id(raw_id)
-        if normalized_id not in candidates:
-            candidates.append(normalized_id)
-
-        target = next(
-            (
-                cls._path(candidate)
-                for candidate in candidates
-                if cls._path(candidate).is_file()
-            ),
-            None,
-        )
+    def read(cls, file_id: str) -> dict:
+        target = cls._find_target(file_id)
         if target is None:
             raise FileNotFoundError(f"找不到工作流: {file_id}")
         cleaned_id = target.stem
@@ -839,8 +1000,6 @@ class WorkflowStore:
         except ValueError as err:
             raise ValueError(f"工作流槽位数据损坏: {err}") from None
 
-        with cls.lock:
-            _write_json_atomic(ACTIVE_META_FILE, {"active_id": cleaned_id})
         return {
             "id": cleaned_id,
             "title": str(data.get("title") or config["display_title"])[:120],
@@ -850,27 +1009,86 @@ class WorkflowStore:
         }
 
     @classmethod
-    def delete(cls, file_id: str) -> dict:
-        raw_id = str(file_id or "").strip()
-        candidates = []
-        if (
-            raw_id
-            and not raw_id.startswith(".")
-            and not re.search(r'[\\/*?:"<>|]', raw_id)
-        ):
-            candidates.append(raw_id)
-        normalized_id = cls._safe_id(raw_id)
-        if normalized_id not in candidates:
-            candidates.append(normalized_id)
+    def load(cls, file_id: str) -> dict:
+        workflow = cls.read(file_id)
+        with cls.lock:
+            _write_json_atomic(ACTIVE_META_FILE, {"active_id": workflow["id"]})
+        return workflow
 
-        target = next(
-            (
-                cls._path(candidate)
-                for candidate in candidates
-                if cls._path(candidate).is_file()
-            ),
-            None,
-        )
+    @classmethod
+    def update_layout(
+        cls,
+        file_id: str,
+        raw_collections,
+        raw_slots,
+        raw_dividers,
+        raw_item_order,
+        updated_at: str,
+    ) -> dict:
+        with cls.lock:
+            workflow = cls.read(file_id)
+            cleaned_id = workflow["id"]
+            config = workflow["pocket_config"]
+
+            patch_map = {}
+            if isinstance(raw_slots, list):
+                for item in raw_slots:
+                    if not isinstance(item, dict):
+                        continue
+                    nid = str(item.get("node_id") or "").strip()
+                    fld = str(item.get("field") or "").strip()
+                    if nid and fld:
+                        patch_map[(nid, fld)] = item
+
+            updated_slots = []
+            for slot in config.get("slots", []):
+                next_slot = copy.deepcopy(slot)
+                patch = patch_map.get((next_slot["node_id"], next_slot["field"]))
+                if patch:
+                    if isinstance(patch.get("label"), str):
+                        trimmed = patch["label"].strip()[:120]
+                        if trimmed:
+                            next_slot["label"] = trimmed
+                    if "group" in patch:
+                        next_slot["group"] = patch.get("group")
+                updated_slots.append(next_slot)
+
+            merged_raw = {
+                "display_title": config.get("display_title"),
+                "output_node_id": config.get("output_node_id"),
+                "output_node_title": config.get("output_node_title"),
+                "collections": raw_collections
+                if isinstance(raw_collections, list)
+                else config.get("collections"),
+                "slots": updated_slots,
+                "dividers": raw_dividers
+                if isinstance(raw_dividers, list)
+                else config.get("dividers"),
+                "item_order": raw_item_order
+                if isinstance(raw_item_order, list)
+                else config.get("item_order"),
+            }
+            next_config = _clean_config(merged_raw)
+
+            payload = {
+                "id": cleaned_id,
+                "title": workflow["title"],
+                "api_prompt": workflow["api_prompt"],
+                "pocket_config": next_config,
+                "updated_at": updated_at,
+            }
+            _write_json_atomic(cls._path(cleaned_id), payload)
+            return {
+                "id": cleaned_id,
+                "title": workflow["title"],
+                "api_prompt": workflow["api_prompt"],
+                "pocket_config": next_config,
+                "updated_at": updated_at,
+            }
+
+    @classmethod
+    def delete(cls, file_id: str) -> dict:
+        target = cls._find_target(file_id)
         if target is None:
             raise FileNotFoundError(f"找不到工作流: {file_id}")
 
@@ -984,6 +1202,8 @@ def _resolve_image_path(request: web.Request) -> Path | None:
 
     if not filename or ".." in filename or ".." in subfolder:
         return None
+
+    subfolder = subfolder.replace("\\", "/").lstrip("/")
 
     if folder_paths is not None:
         try:
@@ -1254,6 +1474,98 @@ def register_routes():
             }
         )
 
+    @_route("GET", "/api/workflows/detail")
+    async def get_workflow_detail(request: web.Request):
+        target_id = str(request.query.get("id") or "").strip()
+        if not target_id:
+            return _error("缺少 workflow id")
+        try:
+            workflow = await asyncio.to_thread(WorkflowStore.read, target_id)
+        except FileNotFoundError:
+            return _error("指定的工作流不存在", status=404)
+        except ValueError as err:
+            return _error("工作流数据损坏", details=str(err))
+
+        return web.json_response(
+            {
+                "ok": True,
+                "workflow": {
+                    "id": workflow["id"],
+                    "title": workflow["title"],
+                    "updated_at": workflow["updated_at"],
+                    "pocket_config": workflow["pocket_config"],
+                },
+            }
+        )
+
+    @_route("POST", "/api/workflows/update_layout")
+    async def update_workflow_layout(request: web.Request):
+        try:
+            data = await request.json()
+        except (json.JSONDecodeError, ValueError):
+            return _error("请求体不是合法 JSON")
+        if not isinstance(data, dict):
+            return _error("请求体必须是 JSON 对象")
+
+        target_id = str(data.get("id") or "").strip()
+        if not target_id:
+            return _error("缺少 workflow id")
+
+        updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        try:
+            updated = await asyncio.to_thread(
+                WorkflowStore.update_layout,
+                target_id,
+                data.get("collections"),
+                data.get("slots"),
+                data.get("dividers"),
+                data.get("item_order"),
+                updated_at,
+            )
+        except FileNotFoundError:
+            return _error("指定的工作流不存在", status=404)
+        except ValueError as err:
+            return _error("工作流布局参数不合法", details=str(err))
+        except OSError as err:
+            return _error("保存工作流布局失败", status=500, details=str(err))
+
+        next_config = updated["pocket_config"]
+        is_active = False
+        with _state_lock:
+            active_id = WorkflowStore.active_id()
+            if active_id == updated["id"]:
+                _state["api_prompt"] = updated["api_prompt"]
+                _state["config"] = copy.deepcopy(next_config)
+                _state["updated_at"] = updated_at
+                is_active = True
+
+        if is_active:
+            sync_payload = {
+                "title": next_config["display_title"],
+                "slots": len(next_config["slots"]),
+                "updated_at": updated_at,
+            }
+            PromptServer.instance.send_sync("pocket:template_synced", sync_payload)
+
+        logger.info(
+            "PocketNAI 已更新工作流「%s」布局（集合 %d 个，槽位 %d 个，分割线 %d 条）",
+            next_config["display_title"],
+            len(next_config["collections"]),
+            len(next_config["slots"]),
+            len(next_config["dividers"]),
+        )
+        return web.json_response(
+            {
+                "ok": True,
+                "id": updated["id"],
+                "title": next_config["display_title"],
+                "slots": len(next_config["slots"]),
+                "updated_at": updated_at,
+                "active_synced": is_active,
+                "pocket_config": next_config,
+            }
+        )
+
     @_route("POST", "/api/workflows/switch")
     async def switch_workflow(request: web.Request):
         try:
@@ -1455,6 +1767,14 @@ def register_routes():
         except ValueError as err:
             return _error("pocket_config 格式错误", details=str(err))
 
+        target_id = WorkflowStore._safe_id(config["display_title"])
+        try:
+            existing = await asyncio.to_thread(WorkflowStore.read, target_id)
+        except (FileNotFoundError, ValueError):
+            existing = None
+        if existing and isinstance(existing.get("pocket_config"), dict):
+            config = _merge_existing_layout(existing["pocket_config"], config)
+
         updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         api_copy = copy.deepcopy(api_prompt)
         with _state_lock:
@@ -1557,7 +1877,7 @@ def register_routes():
             active_id = WorkflowStore.active_id()
             if active_id:
                 try:
-                    on_disk = WorkflowStore.load(active_id)
+                    on_disk = WorkflowStore.read(active_id)
                     disk_orig_prompt = on_disk.get("api_prompt", {})
                     disk_orig_config = on_disk.get("pocket_config", {})
                     orig_slot_map = {

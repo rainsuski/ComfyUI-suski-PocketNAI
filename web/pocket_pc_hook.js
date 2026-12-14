@@ -1,14 +1,23 @@
 import { api } from "/scripts/api.js";
 import { app } from "/scripts/app.js";
 
-const VERSION = "2.1.0";
+const VERSION = "2.2.0";
 const CONFIG_KEY = "pocket_config";
 const SYNC_URL = "/pocket/api/sync_template";
 const WORKFLOWS_URL = "/pocket/api/workflows";
+const WORKFLOW_DETAIL_URL = "/pocket/api/workflows/detail";
+const UPDATE_LAYOUT_URL = "/pocket/api/workflows/update_layout";
 const DELETE_WORKFLOW_URL = "/pocket/api/workflows/delete";
 const CONFIG_URL = "/pocket/api/config";
 const DEFAULT_TITLE = "ComfyUI 工作流";
-const OUTPUT_TYPES = new Set(["SaveImage", "PreviewImage"]);
+const DEFAULT_COLLECTION_ID = "advanced";
+const DEFAULT_COLLECTION_TITLE = "高级参数";
+const MAIN_GROUP_TYPES = new Set(["prompt", "negative", "lm_loras", "pv_tiles"]);
+const OUTPUT_TYPES = new Set([
+  "SaveImage",
+  "PreviewImage",
+  "SuskiConditionalSaveImage",
+]);
 const INTERNAL_WIDGETS = new Set(["control_after_generate", "control_before_generate"]);
 const LORA_NODE_CLASS = "Lora Loader (LoraManager)";
 const LORA_FIELD = "loras";
@@ -33,6 +42,62 @@ function cloneJson(value) {
   return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
 }
 
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function normalizeWorkflowKey(title) {
+  return String(title || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\x00-\x1f\x7f\\/*?:"<>|]+/g, "_")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function slotToken(nodeId, field) {
+  return `slot:${String(nodeId)}::${String(field)}`;
+}
+
+function dividerToken(dividerId) {
+  return `divider:${String(dividerId)}`;
+}
+
+function ensureCollections(rawCollections) {
+  const list = [];
+  const seen = new Set();
+  if (Array.isArray(rawCollections)) {
+    for (const raw of rawCollections) {
+      if (!raw || typeof raw !== "object") continue;
+      const id = String(raw.id || "").trim().slice(0, 64);
+      if (!id || id === "main" || seen.has(id)) continue;
+      seen.add(id);
+      const title = String(raw.title || "").trim().slice(0, 60) || "未命名集合";
+      list.push({ id, title, collapsed: raw.collapsed !== false });
+    }
+  }
+  if (!list.length) {
+    list.push({
+      id: DEFAULT_COLLECTION_ID,
+      title: DEFAULT_COLLECTION_TITLE,
+      collapsed: true,
+    });
+  }
+  return list;
+}
+
+function resolveSlotGroup(rawGroup, type, collections) {
+  const group = String(rawGroup || "").trim();
+  if (group === "main" || collections.some((col) => col.id === group)) return group;
+  if (MAIN_GROUP_TYPES.has(type)) return "main";
+  return collections[0].id;
+}
+
 function activeWorkflowName() {
   let workflow = app.extensionManager?.workflow?.activeWorkflow;
   if (workflow?.value) workflow = workflow.value;
@@ -48,10 +113,21 @@ function configOf(graph) {
   const extra = graph.extra || (graph.extra = {});
   let config = extra[CONFIG_KEY];
   if (!config || typeof config !== "object") {
-    config = { version: VERSION, display_title: activeWorkflowName(), output_node_id: null, slots: [] };
+    config = {
+      version: VERSION,
+      display_title: activeWorkflowName(),
+      output_node_id: null,
+      collections: ensureCollections(null),
+      slots: [],
+      dividers: [],
+      item_order: [],
+    };
     extra[CONFIG_KEY] = config;
   }
   if (!Array.isArray(config.slots)) config.slots = [];
+  if (!Array.isArray(config.dividers)) config.dividers = [];
+  if (!Array.isArray(config.item_order)) config.item_order = [];
+  config.collections = ensureCollections(config.collections);
   config.version = VERSION;
   if (!config.display_title) config.display_title = activeWorkflowName();
   if (!("output_node_id" in config)) config.output_node_id = null;
@@ -421,15 +497,17 @@ function widgetTypeName(widget, node) {
   return "text";
 }
 
-function slotForWidget(node, widget) {
+function slotForWidget(node, widget, collections) {
   const leaves = slotLeafTargets(node, widget);
   if (!leaves.length) return null;
   const type = leafListType(leaves) || widgetTypeName(widget, node);
+  const cols = ensureCollections(collections);
   const slot = {
     node_id: String(node.id),
     field: widget.name,
     label: String(widgetLabel(node, widget)),
     type,
+    group: MAIN_GROUP_TYPES.has(type) ? "main" : cols[0].id,
     default_val: widget.value,
     node_title: String(node.title || node.type || "节点"),
   };
@@ -467,6 +545,7 @@ function slotForWidget(node, widget) {
 
 function normalizeConfig(graph) {
   const config = configOf(graph);
+  const collections = ensureCollections(config.collections);
   const seen = new Set();
   const slots = [];
   for (const slot of config.slots) {
@@ -482,10 +561,12 @@ function normalizeConfig(graph) {
     seen.add(key);
     const leafType = leafListType(leaves);
     const resolution = isResolutionWidget(node, widget);
+    const resolvedType = resolution ? "resolution" : (leafType || slot.type || widgetTypeName(widget, node));
     const next = {
       ...slot,
       node_id: String(slot.node_id),
-      label: String(widgetLabel(node, widget)),
+      label: String(slot.label || widgetLabel(node, widget)),
+      group: resolveSlotGroup(slot.group, resolvedType, collections),
       node_title: String(node.title || node.type || "节点"),
     };
     if (resolution) {
@@ -512,7 +593,36 @@ function normalizeConfig(graph) {
     }
     slots.push(next);
   }
+  config.collections = collections;
   config.slots = slots;
+  config.dividers = Array.isArray(config.dividers)
+    ? config.dividers
+      .filter((d) => d && typeof d === "object" && d.id)
+      .map((d) => ({
+        id: String(d.id),
+        group: resolveSlotGroup(d.group, null, collections),
+        label: String(d.label || "").trim().slice(0, 80),
+      }))
+    : [];
+  const validTokens = new Set([
+    ...slots.map((s) => slotToken(s.node_id, s.field)),
+    ...config.dividers.map((d) => dividerToken(d.id)),
+  ]);
+  const orderSet = new Set();
+  const nextOrder = [];
+  for (const token of Array.isArray(config.item_order) ? config.item_order : []) {
+    if (validTokens.has(token) && !orderSet.has(token)) {
+      orderSet.add(token);
+      nextOrder.push(token);
+    }
+  }
+  for (const token of validTokens) {
+    if (!orderSet.has(token)) {
+      orderSet.add(token);
+      nextOrder.push(token);
+    }
+  }
+  config.item_order = nextOrder;
   config.display_title = activeWorkflowName();
   if (config.output_node_id && !nodeById(config.output_node_id)) {
     config.output_node_id = null;
@@ -529,17 +639,54 @@ function commitConfig(graph) {
   return config;
 }
 
+function applyLayoutToCanvas(pocketConfig) {
+  const graph = app.graph;
+  if (!graph || !pocketConfig || typeof pocketConfig !== "object") return false;
+  const currentConfig = configOf(graph);
+  const nextCollections = ensureCollections(cloneJson(pocketConfig.collections));
+  currentConfig.collections = nextCollections;
+  currentConfig.dividers = Array.isArray(pocketConfig.dividers)
+    ? cloneJson(pocketConfig.dividers)
+    : [];
+  currentConfig.item_order = Array.isArray(pocketConfig.item_order)
+    ? cloneJson(pocketConfig.item_order)
+    : [];
+
+  const incomingMap = new Map(
+    (Array.isArray(pocketConfig.slots) ? pocketConfig.slots : [])
+      .filter((s) => s && s.node_id !== undefined && s.field)
+      .map((s) => [`${String(s.node_id)}:${String(s.field)}`, s]),
+  );
+  for (const slot of currentConfig.slots) {
+    const match = incomingMap.get(`${String(slot.node_id)}:${String(slot.field)}`);
+    if (!match) continue;
+    if (typeof match.label === "string" && match.label.trim()) {
+      slot.label = match.label.trim().slice(0, 120);
+    }
+    slot.group = resolveSlotGroup(match.group, slot.type, nextCollections);
+  }
+  commitConfig(graph);
+  graph.change?.();
+  graph.setDirtyCanvas?.(true, true);
+  return true;
+}
+
 function setSlot(node, widget, enabled) {
   const config = configOf(app.graph);
+  config.collections = ensureCollections(config.collections);
   const index = config.slots.findIndex(
     (slot) => String(slot.node_id) === String(node.id) && slot.field === widget.name,
   );
   if (enabled && index === -1) {
-    const slot = slotForWidget(node, widget);
+    const slot = slotForWidget(node, widget, config.collections);
     if (!slot) return;
     config.slots.push(slot);
+    const token = slotToken(slot.node_id, slot.field);
+    if (!config.item_order.includes(token)) config.item_order.push(token);
   } else if (!enabled && index !== -1) {
-    config.slots.splice(index, 1);
+    const removed = config.slots.splice(index, 1)[0];
+    const token = slotToken(removed.node_id, removed.field);
+    config.item_order = config.item_order.filter((item) => item !== token);
   }
   commitConfig(app.graph);
   app.graph.setDirtyCanvas?.(true, true);
@@ -563,7 +710,13 @@ function clearOutputNode() {
 }
 
 function isOutputNode(node) {
-  return OUTPUT_TYPES.has(node.comfyClass) || OUTPUT_TYPES.has(node.type);
+  const classes = [
+    node?.comfyClass,
+    node?.type,
+    node?.constructor?.comfyClass,
+    node?.constructor?.nodeData?.name,
+  ];
+  return classes.some((name) => OUTPUT_TYPES.has(name));
 }
 
 function nodeMenuItems(node) {
@@ -1048,6 +1201,7 @@ async function pullMobileSlotsToCanvas() {
   graph.beforeChange?.();
   let appliedCount = 0;
   try {
+    applyLayoutToCanvas(config);
     for (const slot of config.slots) {
       if (["prompt", "negative", "pv_tiles"].includes(slot.type)) continue;
       const targetVal = slot.default_val;
@@ -1075,6 +1229,79 @@ function formatRelativeTime(dateString) {
   });
 }
 
+function shortSlotType(type) {
+  return (
+    {
+      prompt: "正面",
+      negative: "负面",
+      text: "文本",
+      seed: "种子",
+      slider: "滑杆",
+      number: "数值",
+      toggle: "开关",
+      combo: "选项",
+      lm_loras: "LoRA",
+      pv_tiles: "磁贴",
+      resolution: "分辨率",
+    }[type] || "参数"
+  );
+}
+
+function createUid(prefix) {
+  return `${prefix}_${Math.random().toString(36).slice(2, 8)}${Date.now().toString(36).slice(-3)}`;
+}
+
+function buildEditorDraft(workflow) {
+  const cfg = workflow?.pocket_config || {};
+  const title = workflow.title || cfg.display_title || workflow.id;
+  const collections = ensureCollections(cfg.collections).map((c) => ({ ...c }));
+  const slots = (Array.isArray(cfg.slots) ? cfg.slots : []).map((s) => ({
+    node_id: String(s.node_id),
+    field: String(s.field),
+    label: String(s.label || s.field),
+    type: String(s.type || "text"),
+    group: resolveSlotGroup(s.group, s.type, collections),
+    node_title: String(s.node_title || `#${s.node_id}`),
+  }));
+  const dividers = (Array.isArray(cfg.dividers) ? cfg.dividers : [])
+    .filter((d) => d && d.id)
+    .map((d) => ({
+      id: String(d.id),
+      group: resolveSlotGroup(d.group, null, collections),
+      label: String(d.label || ""),
+    }));
+
+  const valid = new Set([
+    ...slots.map((s) => slotToken(s.node_id, s.field)),
+    ...dividers.map((d) => dividerToken(d.id)),
+  ]);
+  const item_order = [];
+  const seen = new Set();
+  for (const token of Array.isArray(cfg.item_order) ? cfg.item_order : []) {
+    if (valid.has(token) && !seen.has(token)) {
+      seen.add(token);
+      item_order.push(token);
+    }
+  }
+  for (const token of valid) {
+    if (!seen.has(token)) {
+      seen.add(token);
+      item_order.push(token);
+    }
+  }
+
+  return {
+    id: workflow.id,
+    title,
+    collections,
+    slots,
+    dividers,
+    item_order,
+    syncToCanvas: normalizeWorkflowKey(title) === normalizeWorkflowKey(activeWorkflowName()),
+    saving: false,
+  };
+}
+
 function registerSidebarTab() {
   if (!app.extensionManager?.registerSidebarTab) return;
 
@@ -1086,51 +1313,505 @@ function registerSidebarTab() {
     type: "custom",
     render: (container) => {
       container.innerHTML = `
-        <div class="pocket-sidebar-root" style="display:flex;flex-direction:column;gap:14px;padding:14px;color:var(--fg-color,#ddd);font-size:13px;height:100%;overflow-y:auto;box-sizing:border-box;">
-          <div style="display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid rgba(255,255,255,0.08);padding-bottom:10px;">
+        <div class="pocket-sidebar-root" style="display:flex;flex-direction:column;gap:12px;padding:12px;color:var(--fg-color,#ddd);font-size:12.5px;height:100%;overflow-y:auto;box-sizing:border-box;">
+          <div style="display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid rgba(255,255,255,0.08);padding-bottom:8px;flex:0 0 auto;">
             <div style="font-weight:700;font-size:14px;display:flex;align-items:center;gap:6px;">
               <span>📱</span> PocketNAI
             </div>
             <span style="font-size:11px;opacity:0.6;">v${VERSION}</span>
           </div>
 
-          <div style="display:flex;flex-direction:column;gap:8px;">
-            <button id="pocket-btn-push-main" style="display:flex;align-items:center;justify-content:center;gap:8px;padding:10px 14px;border:none;border-radius:8px;background:linear-gradient(135deg,#ff8fbe,#b496ff);color:#101218;font-weight:700;font-size:13px;cursor:pointer;transition:opacity 0.2s;">
-              <span>📱</span> 推送当前工作流至手机
-            </button>
-            <button id="pocket-btn-pull-slots" style="display:flex;align-items:center;justify-content:center;gap:6px;padding:8px 12px;border:1px solid rgba(255,255,255,0.12);border-radius:8px;background:rgba(255,255,255,0.04);color:var(--fg-color,#ddd);font-size:12px;cursor:pointer;">
-              <span>📥</span> 拉取手机端副本参数至画布
-            </button>
+          <div id="pocket-msg-banner" style="display:none;padding:7px 10px;border-radius:6px;font-size:11.5px;word-break:break-word;flex:0 0 auto;"></div>
+
+          <div id="pocket-list-view" style="display:flex;flex-direction:column;gap:10px;">
+            <div style="display:flex;flex-direction:column;gap:7px;">
+              <button id="pocket-btn-push-main" style="display:flex;align-items:center;justify-content:center;gap:7px;padding:9px 12px;border:none;border-radius:8px;background:linear-gradient(135deg,#ff8fbe,#b496ff);color:#101218;font-weight:700;font-size:12.5px;cursor:pointer;transition:opacity 0.2s;">
+                <span>📱</span> 推送当前工作流至手机
+              </button>
+              <button id="pocket-btn-pull-slots" style="display:flex;align-items:center;justify-content:center;gap:6px;padding:7px 10px;border:1px solid rgba(255,255,255,0.12);border-radius:8px;background:rgba(255,255,255,0.04);color:var(--fg-color,#ddd);font-size:11.5px;cursor:pointer;">
+                <span>📥</span> 拉取手机端副本参数至画布
+              </button>
+            </div>
+
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-top:4px;">
+              <span style="font-weight:600;font-size:12px;opacity:0.8;">已推送模板副本</span>
+              <button id="pocket-btn-refresh-list" style="background:none;border:none;color:var(--fg-color,#aaa);cursor:pointer;font-size:13px;padding:2px 4px;" title="刷新列表">🔄</button>
+            </div>
+
+            <div id="pocket-workflows-container" style="display:flex;flex-direction:column;gap:8px;min-height:80px;">
+              <div style="opacity:0.5;text-align:center;padding:16px 0;font-size:12px;">加载模板列表中…</div>
+            </div>
           </div>
 
-          <div id="pocket-msg-banner" style="display:none;padding:8px 10px;border-radius:6px;font-size:12px;word-break:break-word;"></div>
-
-          <div style="display:flex;align-items:center;justify-content:space-between;margin-top:6px;">
-            <span style="font-weight:600;font-size:12px;opacity:0.8;">已推送模板副本</span>
-            <button id="pocket-btn-refresh-list" style="background:none;border:none;color:var(--fg-color,#aaa);cursor:pointer;font-size:13px;padding:2px 4px;" title="刷新列表">🔄</button>
-          </div>
-
-          <div id="pocket-workflows-container" style="display:flex;flex-direction:column;gap:8px;min-height:80px;">
-            <div style="opacity:0.5;text-align:center;padding:16px 0;font-size:12px;">加载模板列表中…</div>
-          </div>
+          <div id="pocket-editor-view" style="display:none;flex-direction:column;gap:10px;min-height:0;"></div>
         </div>
       `;
 
+      const listView = container.querySelector("#pocket-list-view");
+      const editorView = container.querySelector("#pocket-editor-view");
       const pushMainBtn = container.querySelector("#pocket-btn-push-main");
       const pullSlotsBtn = container.querySelector("#pocket-btn-pull-slots");
       const refreshListBtn = container.querySelector("#pocket-btn-refresh-list");
       const banner = container.querySelector("#pocket-msg-banner");
       const workflowsList = container.querySelector("#pocket-workflows-container");
 
+      let bannerTimer = null;
+      let editorDraft = null;
+      let dragState = null;
+
       const showNotice = (msg, isError = false) => {
+        clearTimeout(bannerTimer);
         banner.style.display = "block";
         banner.style.background = isError ? "rgba(255,80,80,0.15)" : "rgba(80,220,120,0.15)";
         banner.style.border = isError ? "1px solid rgba(255,80,80,0.3)" : "1px solid rgba(80,220,120,0.3)";
         banner.style.color = isError ? "#ff8080" : "#70e090";
         banner.textContent = msg;
-        setTimeout(() => {
+        bannerTimer = setTimeout(() => {
           banner.style.display = "none";
         }, 4000);
+      };
+
+      const editorGroupItems = (groupId) => {
+        if (!editorDraft) return [];
+        const slotMap = new Map(editorDraft.slots.map((s) => [slotToken(s.node_id, s.field), s]));
+        const divMap = new Map(editorDraft.dividers.map((d) => [dividerToken(d.id), d]));
+        const items = [];
+        for (const token of editorDraft.item_order) {
+          if (slotMap.has(token)) {
+            const slot = slotMap.get(token);
+            if (slot.group === groupId) items.push({ kind: "slot", token, data: slot });
+          } else if (divMap.has(token)) {
+            const divider = divMap.get(token);
+            if (divider.group === groupId) items.push({ kind: "divider", token, data: divider });
+          }
+        }
+        return items;
+      };
+
+      const moveOrderToken = (groupId, token, delta) => {
+        const items = editorGroupItems(groupId);
+        const idx = items.findIndex((entry) => entry.token === token);
+        const targetIdx = idx + delta;
+        if (idx < 0 || targetIdx < 0 || targetIdx >= items.length) return;
+        const posA = editorDraft.item_order.indexOf(items[idx].token);
+        const posB = editorDraft.item_order.indexOf(items[targetIdx].token);
+        if (posA < 0 || posB < 0) return;
+        const next = [...editorDraft.item_order];
+        [next[posA], next[posB]] = [next[posB], next[posA]];
+        editorDraft.item_order = next;
+      };
+
+      const moveTokenRelative = (srcToken, targetToken, targetGroup) => {
+        if (!editorDraft || !srcToken || srcToken === targetToken) return;
+        const slot = editorDraft.slots.find((s) => slotToken(s.node_id, s.field) === srcToken);
+        const divider = editorDraft.dividers.find((d) => dividerToken(d.id) === srcToken);
+        if (slot) slot.group = targetGroup;
+        if (divider) divider.group = targetGroup;
+
+        const filtered = editorDraft.item_order.filter((t) => t !== srcToken);
+        const targetPos = targetToken ? filtered.indexOf(targetToken) : -1;
+        if (targetPos >= 0) filtered.splice(targetPos, 0, srcToken);
+        else filtered.push(srcToken);
+        editorDraft.item_order = filtered;
+      };
+
+      const closeEditor = () => {
+        editorDraft = null;
+        dragState = null;
+        editorView.style.display = "none";
+        editorView.innerHTML = "";
+        listView.style.display = "flex";
+        void loadWorkflowsList();
+      };
+
+      const renderEditor = () => {
+        if (!editorDraft) return;
+        listView.style.display = "none";
+        editorView.style.display = "flex";
+
+        const groupOptionsHtml = (selectedGroup) => [
+          `<option value="main"${selectedGroup === "main" ? " selected" : ""}>主面板</option>`,
+          ...editorDraft.collections.map(
+            (col, idx) =>
+              `<option value="${escapeHtml(col.id)}"${selectedGroup === col.id ? " selected" : ""}>${escapeHtml(col.title)}${idx === 0 ? "（默认）" : ""}</option>`,
+          ),
+        ].join("");
+
+        const containers = [
+          { id: "main", title: "主面板", isMain: true },
+          ...editorDraft.collections.map((col, idx) => ({
+            id: col.id,
+            title: col.title,
+            isMain: false,
+            isDefault: idx === 0,
+          })),
+        ];
+
+        const collectionsHtml = editorDraft.collections.map((col, idx) => `
+          <div style="display:flex;align-items:center;gap:4px;padding:5px 6px;border-radius:6px;border:1px solid rgba(255,255,255,0.08);background:rgba(255,255,255,0.03);">
+            <span style="font-size:10px;padding:1px 4px;border-radius:4px;background:${idx === 0 ? "rgba(255,143,190,0.2)" : "rgba(255,255,255,0.08)"};color:${idx === 0 ? "#ff9fc4" : "#aaa"};flex:0 0 auto;">${idx === 0 ? "默认" : `#${idx + 1}`}</span>
+            <input class="pocket-ed-col-title" data-cid="${escapeHtml(col.id)}" type="text" maxlength="60" value="${escapeHtml(col.title)}" style="min-width:0;flex:1;padding:3px 6px;border:1px solid rgba(255,255,255,0.12);border-radius:4px;background:rgba(0,0,0,0.25);color:inherit;font-size:11.5px;outline:none;" />
+            <button class="pocket-ed-col-fold" data-cid="${escapeHtml(col.id)}" title="${col.collapsed ? "默认折叠（点击改为默认展开）" : "默认展开（点击改为默认折叠）"}" style="padding:2px 5px;border:1px solid rgba(255,255,255,0.12);border-radius:4px;background:rgba(255,255,255,0.04);color:${col.collapsed ? "#aaa" : "#70e090"};font-size:10px;cursor:pointer;flex:0 0 auto;">${col.collapsed ? "折叠" : "展开"}</button>
+            <button class="pocket-ed-col-up" data-idx="${idx}" ${idx === 0 ? "disabled" : ""} style="padding:2px 4px;border:1px solid rgba(255,255,255,0.1);border-radius:4px;background:none;color:inherit;font-size:10px;cursor:pointer;opacity:${idx === 0 ? "0.3" : "0.85"};">↑</button>
+            <button class="pocket-ed-col-down" data-idx="${idx}" ${idx === editorDraft.collections.length - 1 ? "disabled" : ""} style="padding:2px 4px;border:1px solid rgba(255,255,255,0.1);border-radius:4px;background:none;color:inherit;font-size:10px;cursor:pointer;opacity:${idx === editorDraft.collections.length - 1 ? "0.3" : "0.85"};">↓</button>
+            <button class="pocket-ed-col-del" data-cid="${escapeHtml(col.id)}" ${editorDraft.collections.length <= 1 ? "disabled" : ""} title="${editorDraft.collections.length <= 1 ? "至少保留一个默认集合" : "删除集合（内部槽位将迁移至默认集合）"}" style="padding:2px 5px;border:1px solid rgba(255,80,80,0.25);border-radius:4px;background:none;color:#ff8080;font-size:10px;cursor:pointer;opacity:${editorDraft.collections.length <= 1 ? "0.3" : "0.9"};">✕</button>
+          </div>
+        `).join("");
+
+        const containersHtml = containers.map((containerInfo) => {
+          const items = editorGroupItems(containerInfo.id);
+          const rowsHtml = items.length
+            ? items.map((item, idx) => {
+              const isFirst = idx === 0;
+              const isLast = idx === items.length - 1;
+              if (item.kind === "slot") {
+                const s = item.data;
+                return `
+                  <div class="pocket-ed-row" draggable="true" data-token="${escapeHtml(item.token)}" data-group="${escapeHtml(containerInfo.id)}" style="display:flex;flex-direction:column;gap:5px;padding:6px 7px;border-radius:6px;border:1px solid rgba(255,255,255,0.08);background:rgba(255,255,255,0.025);">
+                    <div style="display:flex;align-items:center;gap:4px;">
+                      <span class="pocket-ed-drag" title="拖拽排序" style="cursor:grab;opacity:0.5;font-size:12px;padding:0 2px;user-select:none;">⋮⋮</span>
+                      <span style="font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(180,150,255,0.16);color:#c7b2ff;flex:0 0 auto;">${escapeHtml(shortSlotType(s.type))}</span>
+                      <input class="pocket-ed-slot-label" data-token="${escapeHtml(item.token)}" type="text" maxlength="120" value="${escapeHtml(s.label)}" style="min-width:0;flex:1;padding:3px 6px;border:1px solid rgba(255,255,255,0.12);border-radius:4px;background:rgba(0,0,0,0.25);color:inherit;font-size:11.5px;outline:none;" />
+                      <button class="pocket-ed-item-up" data-group="${escapeHtml(containerInfo.id)}" data-token="${escapeHtml(item.token)}" ${isFirst ? "disabled" : ""} style="padding:2px 4px;border:1px solid rgba(255,255,255,0.1);border-radius:4px;background:none;color:inherit;font-size:10px;cursor:pointer;opacity:${isFirst ? "0.3" : "0.85"};">↑</button>
+                      <button class="pocket-ed-item-down" data-group="${escapeHtml(containerInfo.id)}" data-token="${escapeHtml(item.token)}" ${isLast ? "disabled" : ""} style="padding:2px 4px;border:1px solid rgba(255,255,255,0.1);border-radius:4px;background:none;color:inherit;font-size:10px;cursor:pointer;opacity:${isLast ? "0.3" : "0.85"};">↓</button>
+                    </div>
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding-left:16px;">
+                      <span style="font-size:10px;opacity:0.55;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(s.node_title)} · ${escapeHtml(s.field)}">#${escapeHtml(s.node_id)} · ${escapeHtml(s.field)}</span>
+                      <select class="pocket-ed-item-group" data-kind="slot" data-token="${escapeHtml(item.token)}" style="max-width:130px;padding:2px 4px;border:1px solid rgba(255,255,255,0.12);border-radius:4px;background:#1b1d24;color:inherit;font-size:10.5px;outline:none;">
+                        ${groupOptionsHtml(s.group)}
+                      </select>
+                    </div>
+                  </div>
+                `;
+              }
+              const d = item.data;
+              return `
+                <div class="pocket-ed-row" draggable="true" data-token="${escapeHtml(item.token)}" data-group="${escapeHtml(containerInfo.id)}" style="display:flex;flex-direction:column;gap:5px;padding:6px 7px;border-radius:6px;border:1px dashed rgba(255,143,190,0.28);background:rgba(255,143,190,0.04);">
+                  <div style="display:flex;align-items:center;gap:4px;">
+                    <span class="pocket-ed-drag" title="拖拽排序" style="cursor:grab;opacity:0.5;font-size:12px;padding:0 2px;user-select:none;">⋮⋮</span>
+                    <span style="font-size:10px;padding:1px 5px;border-radius:4px;background:rgba(255,143,190,0.18);color:#ff9fc4;flex:0 0 auto;">分割线</span>
+                    <input class="pocket-ed-div-label" data-id="${escapeHtml(d.id)}" type="text" maxlength="80" placeholder="可选文字（留空纯线）" value="${escapeHtml(d.label)}" style="min-width:0;flex:1;padding:3px 6px;border:1px solid rgba(255,255,255,0.12);border-radius:4px;background:rgba(0,0,0,0.25);color:inherit;font-size:11.5px;outline:none;" />
+                    <button class="pocket-ed-item-up" data-group="${escapeHtml(containerInfo.id)}" data-token="${escapeHtml(item.token)}" ${isFirst ? "disabled" : ""} style="padding:2px 4px;border:1px solid rgba(255,255,255,0.1);border-radius:4px;background:none;color:inherit;font-size:10px;cursor:pointer;opacity:${isFirst ? "0.3" : "0.85"};">↑</button>
+                    <button class="pocket-ed-item-down" data-group="${escapeHtml(containerInfo.id)}" data-token="${escapeHtml(item.token)}" ${isLast ? "disabled" : ""} style="padding:2px 4px;border:1px solid rgba(255,255,255,0.1);border-radius:4px;background:none;color:inherit;font-size:10px;cursor:pointer;opacity:${isLast ? "0.3" : "0.85"};">↓</button>
+                    <button class="pocket-ed-div-del" data-id="${escapeHtml(d.id)}" title="删除分割线" style="padding:2px 5px;border:1px solid rgba(255,80,80,0.25);border-radius:4px;background:none;color:#ff8080;font-size:10px;cursor:pointer;">✕</button>
+                  </div>
+                  <div style="display:flex;align-items:center;justify-content:flex-end;gap:6px;">
+                    <select class="pocket-ed-item-group" data-kind="divider" data-id="${escapeHtml(d.id)}" style="max-width:130px;padding:2px 4px;border:1px solid rgba(255,255,255,0.12);border-radius:4px;background:#1b1d24;color:inherit;font-size:10.5px;outline:none;">
+                      ${groupOptionsHtml(d.group)}
+                    </select>
+                  </div>
+                </div>
+              `;
+            }).join("")
+            : `<div class="pocket-ed-empty" data-group="${escapeHtml(containerInfo.id)}" style="padding:10px 6px;border:1px dashed rgba(255,255,255,0.08);border-radius:6px;text-align:center;font-size:11px;opacity:0.5;">暂无内容（可从其他集合移入或添加分割线）</div>`;
+
+          return `
+            <div class="pocket-ed-group" data-group="${escapeHtml(containerInfo.id)}" style="display:flex;flex-direction:column;gap:6px;padding:8px;border-radius:8px;border:1px solid rgba(255,255,255,0.08);background:rgba(255,255,255,0.02);">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                <div style="display:flex;align-items:center;gap:5px;min-width:0;">
+                  <strong style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${containerInfo.isMain ? "#9cd0ff" : "#ff9fc4"};">${escapeHtml(containerInfo.title)}</strong>
+                  <span style="font-size:10px;opacity:0.55;">(${items.length})</span>
+                </div>
+                <button class="pocket-ed-add-div" data-group="${escapeHtml(containerInfo.id)}" style="padding:2px 7px;border:1px solid rgba(255,143,190,0.3);border-radius:5px;background:rgba(255,143,190,0.08);color:#ff9fc4;font-size:10.5px;cursor:pointer;flex:0 0 auto;">+ 分割线</button>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:5px;">
+                ${rowsHtml}
+              </div>
+            </div>
+          `;
+        }).join("");
+
+        editorView.innerHTML = `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 8px;border-radius:8px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);">
+            <button id="pocket-ed-back" style="padding:4px 8px;border:1px solid rgba(255,255,255,0.14);border-radius:6px;background:rgba(255,255,255,0.05);color:inherit;font-size:11.5px;cursor:pointer;flex:0 0 auto;">← 返回</button>
+            <strong style="min-width:0;flex:1;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:center;" title="${escapeHtml(editorDraft.title)}">${escapeHtml(editorDraft.title)}</strong>
+            <button id="pocket-ed-save" ${editorDraft.saving ? "disabled" : ""} style="padding:4px 10px;border:none;border-radius:6px;background:linear-gradient(135deg,#ff8fbe,#b496ff);color:#101218;font-weight:700;font-size:11.5px;cursor:pointer;flex:0 0 auto;">${editorDraft.saving ? "保存中…" : "💾 保存"}</button>
+          </div>
+
+          <label style="display:flex;align-items:center;gap:6px;font-size:11px;opacity:0.85;cursor:pointer;padding:2px 4px;user-select:none;">
+            <input id="pocket-ed-sync-canvas" type="checkbox" ${editorDraft.syncToCanvas ? "checked" : ""} style="margin:0;cursor:pointer;" />
+            <span>同时写入当前画布（导出/分享工作流可带出此布局）</span>
+          </label>
+
+          <div style="display:flex;flex-direction:column;gap:6px;padding:8px;border-radius:8px;border:1px solid rgba(255,255,255,0.08);background:rgba(255,255,255,0.02);">
+            <div style="display:flex;align-items:center;justify-content:space-between;">
+              <span style="font-weight:600;font-size:11.5px;opacity:0.85;">自定义集合</span>
+              <button id="pocket-ed-add-col" style="padding:2px 7px;border:1px solid rgba(180,150,255,0.35);border-radius:5px;background:rgba(180,150,255,0.1);color:#c7b2ff;font-size:10.5px;cursor:pointer;">+ 新建集合</button>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:5px;">
+              ${collectionsHtml}
+            </div>
+          </div>
+
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            ${containersHtml}
+          </div>
+        `;
+
+        editorView.querySelector("#pocket-ed-back").onclick = closeEditor;
+
+        editorView.querySelector("#pocket-ed-sync-canvas").onchange = (e) => {
+          if (editorDraft) editorDraft.syncToCanvas = Boolean(e.target.checked);
+        };
+
+        editorView.querySelector("#pocket-ed-save").onclick = async () => {
+          if (!editorDraft || editorDraft.saving) return;
+          editorDraft.saving = true;
+          renderEditor();
+          try {
+            const res = await api.fetchApi(UPDATE_LAYOUT_URL, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                id: editorDraft.id,
+                collections: editorDraft.collections,
+                slots: editorDraft.slots.map((s) => ({
+                  node_id: s.node_id,
+                  field: s.field,
+                  label: s.label,
+                  group: s.group,
+                })),
+                dividers: editorDraft.dividers,
+                item_order: editorDraft.item_order,
+              }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(data?.error?.details || data?.error?.message || "保存失败");
+
+            let syncedCanvas = false;
+            if (editorDraft.syncToCanvas && data?.pocket_config) {
+              syncedCanvas = applyLayoutToCanvas(data.pocket_config);
+            }
+
+            const targets = [];
+            if (data.active_synced) targets.push("手机");
+            if (syncedCanvas) targets.push("当前画布");
+            showNotice(
+              targets.length
+                ? `已保存「${editorDraft.title}」并同步至${targets.join("与")}`
+                : `已保存「${editorDraft.title}」副本布局`,
+            );
+          } catch (err) {
+            showNotice(`保存失败: ${err.message}`, true);
+          } finally {
+            if (editorDraft) {
+              editorDraft.saving = false;
+              renderEditor();
+            }
+          }
+        };
+
+        editorView.querySelector("#pocket-ed-add-col").onclick = () => {
+          const nextIndex = editorDraft.collections.length + 1;
+          editorDraft.collections.push({
+            id: createUid("col"),
+            title: `自定义集合${nextIndex}`,
+            collapsed: true,
+          });
+          renderEditor();
+        };
+
+        editorView.querySelectorAll(".pocket-ed-col-title").forEach((input) => {
+          input.oninput = () => {
+            const col = editorDraft.collections.find((c) => c.id === input.dataset.cid);
+            if (col) col.title = input.value;
+          };
+          input.onchange = () => {
+            const col = editorDraft.collections.find((c) => c.id === input.dataset.cid);
+            if (col) {
+              col.title = col.title.trim() || "未命名集合";
+              renderEditor();
+            }
+          };
+        });
+
+        editorView.querySelectorAll(".pocket-ed-col-fold").forEach((btn) => {
+          btn.onclick = () => {
+            const col = editorDraft.collections.find((c) => c.id === btn.dataset.cid);
+            if (col) {
+              col.collapsed = !col.collapsed;
+              renderEditor();
+            }
+          };
+        });
+
+        editorView.querySelectorAll(".pocket-ed-col-up").forEach((btn) => {
+          btn.onclick = () => {
+            const idx = Number(btn.dataset.idx);
+            if (idx > 0) {
+              [editorDraft.collections[idx - 1], editorDraft.collections[idx]] = [
+                editorDraft.collections[idx],
+                editorDraft.collections[idx - 1],
+              ];
+              renderEditor();
+            }
+          };
+        });
+
+        editorView.querySelectorAll(".pocket-ed-col-down").forEach((btn) => {
+          btn.onclick = () => {
+            const idx = Number(btn.dataset.idx);
+            if (idx < editorDraft.collections.length - 1) {
+              [editorDraft.collections[idx], editorDraft.collections[idx + 1]] = [
+                editorDraft.collections[idx + 1],
+                editorDraft.collections[idx],
+              ];
+              renderEditor();
+            }
+          };
+        });
+
+        editorView.querySelectorAll(".pocket-ed-col-del").forEach((btn) => {
+          btn.onclick = () => {
+            if (editorDraft.collections.length <= 1) return;
+            const cid = btn.dataset.cid;
+            editorDraft.collections = editorDraft.collections.filter((c) => c.id !== cid);
+            const fallback = editorDraft.collections[0].id;
+            for (const slot of editorDraft.slots) {
+              if (slot.group === cid) slot.group = fallback;
+            }
+            for (const div of editorDraft.dividers) {
+              if (div.group === cid) div.group = fallback;
+            }
+            renderEditor();
+          };
+        });
+
+        editorView.querySelectorAll(".pocket-ed-add-div").forEach((btn) => {
+          btn.onclick = () => {
+            const id = createUid("div");
+            editorDraft.dividers.push({ id, group: btn.dataset.group, label: "" });
+            editorDraft.item_order.push(dividerToken(id));
+            renderEditor();
+          };
+        });
+
+        editorView.querySelectorAll(".pocket-ed-slot-label").forEach((input) => {
+          input.oninput = () => {
+            const slot = editorDraft.slots.find((s) => slotToken(s.node_id, s.field) === input.dataset.token);
+            if (slot) slot.label = input.value;
+          };
+        });
+
+        editorView.querySelectorAll(".pocket-ed-div-label").forEach((input) => {
+          input.oninput = () => {
+            const div = editorDraft.dividers.find((d) => d.id === input.dataset.id);
+            if (div) div.label = input.value;
+          };
+        });
+
+        editorView.querySelectorAll(".pocket-ed-div-del").forEach((btn) => {
+          btn.onclick = () => {
+            const id = btn.dataset.id;
+            editorDraft.dividers = editorDraft.dividers.filter((d) => d.id !== id);
+            editorDraft.item_order = editorDraft.item_order.filter((t) => t !== dividerToken(id));
+            renderEditor();
+          };
+        });
+
+        editorView.querySelectorAll(".pocket-ed-item-up").forEach((btn) => {
+          btn.onclick = () => {
+            moveOrderToken(btn.dataset.group, btn.dataset.token, -1);
+            renderEditor();
+          };
+        });
+
+        editorView.querySelectorAll(".pocket-ed-item-down").forEach((btn) => {
+          btn.onclick = () => {
+            moveOrderToken(btn.dataset.group, btn.dataset.token, 1);
+            renderEditor();
+          };
+        });
+
+        editorView.querySelectorAll(".pocket-ed-item-group").forEach((select) => {
+          select.onchange = () => {
+            const nextGroup = select.value;
+            let token = "";
+            if (select.dataset.kind === "slot") {
+              const slot = editorDraft.slots.find((s) => slotToken(s.node_id, s.field) === select.dataset.token);
+              if (slot) {
+                slot.group = nextGroup;
+                token = slotToken(slot.node_id, slot.field);
+              }
+            } else {
+              const div = editorDraft.dividers.find((d) => d.id === select.dataset.id);
+              if (div) {
+                div.group = nextGroup;
+                token = dividerToken(div.id);
+              }
+            }
+            if (token) {
+              editorDraft.item_order = editorDraft.item_order.filter((t) => t !== token);
+              editorDraft.item_order.push(token);
+            }
+            renderEditor();
+          };
+        });
+
+        editorView.querySelectorAll(".pocket-ed-row").forEach((row) => {
+          row.ondragstart = (e) => {
+            if (e.target.closest("input, select, button")) {
+              e.preventDefault();
+              return;
+            }
+            dragState = { token: row.dataset.token, group: row.dataset.group };
+            row.style.opacity = "0.5";
+            e.dataTransfer?.setData("text/plain", row.dataset.token);
+          };
+          row.ondragend = () => {
+            dragState = null;
+            row.style.opacity = "1";
+          };
+          row.ondragover = (e) => {
+            if (!dragState || dragState.token === row.dataset.token) return;
+            e.preventDefault();
+            row.style.borderColor = "#ff8fbe";
+          };
+          row.ondragleave = () => {
+            row.style.borderColor = row.querySelector(".pocket-ed-div-label")
+              ? "rgba(255,143,190,0.28)"
+              : "rgba(255,255,255,0.08)";
+          };
+          row.ondrop = (e) => {
+            e.preventDefault();
+            if (!dragState || dragState.token === row.dataset.token) return;
+            moveTokenRelative(dragState.token, row.dataset.token, row.dataset.group);
+            dragState = null;
+            renderEditor();
+          };
+        });
+
+        editorView.querySelectorAll(".pocket-ed-empty").forEach((emptyEl) => {
+          emptyEl.ondragover = (e) => {
+            if (!dragState) return;
+            e.preventDefault();
+            emptyEl.style.borderColor = "#ff8fbe";
+          };
+          emptyEl.ondragleave = () => {
+            emptyEl.style.borderColor = "rgba(255,255,255,0.08)";
+          };
+          emptyEl.ondrop = (e) => {
+            e.preventDefault();
+            if (!dragState) return;
+            moveTokenRelative(dragState.token, null, emptyEl.dataset.group);
+            dragState = null;
+            renderEditor();
+          };
+        });
+      };
+
+      const openEditor = async (targetId) => {
+        try {
+          const res = await api.fetchApi(`${WORKFLOW_DETAIL_URL}?id=${encodeURIComponent(targetId)}`);
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data?.workflow) {
+            throw new Error(data?.error?.details || data?.error?.message || "读取工作流失败");
+          }
+          editorDraft = buildEditorDraft(data.workflow);
+          renderEditor();
+        } catch (err) {
+          showNotice(`打开编辑失败: ${err.message}`, true);
+        }
       };
 
       const loadWorkflowsList = async () => {
@@ -1153,22 +1834,29 @@ function registerSidebarTab() {
           workflowsList.innerHTML = items.map((item) => {
             const isActive = item.id === activeId;
             return `
-              <div class="pocket-wf-card" data-id="${item.id}" style="display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:8px;border:1px solid ${isActive ? "rgba(255,143,190,0.4)" : "rgba(255,255,255,0.08)"};background:${isActive ? "rgba(255,143,190,0.08)" : "rgba(255,255,255,0.03)"};">
+              <div class="pocket-wf-card" data-id="${escapeHtml(item.id)}" style="display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:8px;border:1px solid ${isActive ? "rgba(255,143,190,0.4)" : "rgba(255,255,255,0.08)"};background:${isActive ? "rgba(255,143,190,0.08)" : "rgba(255,255,255,0.03)"};">
                 <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;">
-                  <strong style="font-size:13px;word-break:break-all;color:${isActive ? "#ff9fc4" : "inherit"};">${item.title}</strong>
+                  <strong style="font-size:13px;word-break:break-all;color:${isActive ? "#ff9fc4" : "inherit"};">${escapeHtml(item.title)}</strong>
                   ${isActive ? '<span style="font-size:10px;padding:2px 6px;border-radius:4px;background:rgba(255,143,190,0.2);color:#ff8fbe;white-space:nowrap;">活动中</span>' : ""}
                 </div>
                 <div style="font-size:11px;opacity:0.6;display:flex;align-items:center;justify-content:space-between;">
                   <span>${item.slots_count} 个槽位</span>
-                  <span>${formatRelativeTime(item.updated_at)}</span>
+                  <span>${escapeHtml(formatRelativeTime(item.updated_at))}</span>
                 </div>
-                <div style="display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:4px;padding-top:6px;border-top:1px solid rgba(255,255,255,0.05);">
-                  <button class="pocket-btn-repush" data-title="${item.title}" style="background:none;border:1px solid rgba(255,255,255,0.15);border-radius:4px;color:var(--fg-color,#ccc);font-size:11px;padding:3px 8px;cursor:pointer;">覆盖推送</button>
-                  <button class="pocket-btn-del" data-id="${item.id}" data-title="${item.title}" style="background:none;border:1px solid rgba(255,80,80,0.25);border-radius:4px;color:#ff8080;font-size:11px;padding:3px 8px;cursor:pointer;">删除</button>
+                <div style="display:flex;align-items:center;justify-content:flex-end;gap:6px;margin-top:4px;padding-top:6px;border-top:1px solid rgba(255,255,255,0.05);">
+                  <button class="pocket-btn-edit" data-id="${escapeHtml(item.id)}" style="background:rgba(180,150,255,0.12);border:1px solid rgba(180,150,255,0.3);border-radius:4px;color:#c7b2ff;font-size:11px;padding:3px 8px;cursor:pointer;">编辑</button>
+                  <button class="pocket-btn-repush" data-title="${escapeHtml(item.title)}" style="background:none;border:1px solid rgba(255,255,255,0.15);border-radius:4px;color:var(--fg-color,#ccc);font-size:11px;padding:3px 8px;cursor:pointer;">覆盖推送</button>
+                  <button class="pocket-btn-del" data-id="${escapeHtml(item.id)}" data-title="${escapeHtml(item.title)}" style="background:none;border:1px solid rgba(255,80,80,0.25);border-radius:4px;color:#ff8080;font-size:11px;padding:3px 8px;cursor:pointer;">删除</button>
                 </div>
               </div>
             `;
           }).join("");
+
+          workflowsList.querySelectorAll(".pocket-btn-edit").forEach((btn) => {
+            btn.onclick = () => {
+              void openEditor(btn.getAttribute("data-id"));
+            };
+          });
 
           workflowsList.querySelectorAll(".pocket-btn-repush").forEach((btn) => {
             btn.onclick = async () => {
@@ -1210,11 +1898,13 @@ function registerSidebarTab() {
             };
           });
         } catch (err) {
-          workflowsList.innerHTML = `<div style="color:#ff8080;text-align:center;padding:10px 0;font-size:12px;">加载失败: ${err.message}</div>`;
+          workflowsList.innerHTML = `<div style="color:#ff8080;text-align:center;padding:10px 0;font-size:12px;">加载失败: ${escapeHtml(err.message)}</div>`;
         }
       };
 
-      sidebarRefreshHandler = loadWorkflowsList;
+      sidebarRefreshHandler = () => {
+        if (!editorDraft) void loadWorkflowsList();
+      };
 
       pushMainBtn.onclick = async () => {
         pushMainBtn.disabled = true;
@@ -1235,7 +1925,7 @@ function registerSidebarTab() {
         pullSlotsBtn.disabled = true;
         try {
           const count = await pullMobileSlotsToCanvas();
-          showNotice(`已将手机端 ${count} 个参数更新至画布`);
+          showNotice(`已将手机端 ${count} 个参数与排版更新至画布`);
         } catch (err) {
           showNotice(`拉取参数失败: ${err.message}`, true);
         } finally {

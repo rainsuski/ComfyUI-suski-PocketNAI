@@ -3717,3 +3717,54 @@ a {
   color: var(--text-dim);
   font-variant-numeric: tabular-nums;
 }
+
+/* 新增: 主面板参数卡片、集合内富控件与分割线 */
+.main-param-card {
+  padding: 14px 15px 15px;
+}
+
+.collection-rich-slot {
+  display: flex;
+  flex-direction: column;
+  padding-top: 3px;
+}
+
+.pocket-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 12px;
+  margin: 2px 4px;
+}
+
+.pocket-divider::before,
+.pocket-divider::after {
+  content: "";
+  flex: 1 1 auto;
+  height: 1px;
+  background: linear-gradient(90deg,
+      transparent,
+      var(--line-strong) 20%,
+      var(--line-strong) 80%,
+      transparent);
+}
+
+.pocket-divider:not(.has-label)::after {
+  display: none;
+}
+
+.pocket-divider.has-label span {
+  flex: 0 1 auto;
+  max-width: 78%;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pocket-divider.in-collection {
+  margin: 2px 0;
+}
