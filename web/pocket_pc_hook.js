@@ -30,6 +30,10 @@ const RESOLUTION_ALIGNMENTS = Object.freeze([8, 16, 32, 64]);
 const RESOLUTION_CANVAS_LIMITS = Object.freeze([2048, 4096, 8192]);
 const RESOLUTION_MIN = 16;
 const RESOLUTION_MAX = 16384;
+const QGM_NODE_CLASS = "QuickGroupManager";
+const QGM_FIELD = "quick_group_manager";
+const QGM_PROPERTY = "quickGroupManagerState";
+const QGM_MODE = Object.freeze({ ALWAYS: 0, NEVER: 2, BYPASS: 4 });
 
 let nativeGraphToPrompt = null;
 let syncInFlight = null;
@@ -139,13 +143,34 @@ function peekConfig(graph) {
   return config && Array.isArray(config.slots) ? config : null;
 }
 
+function findGraphNodeDirect(graph, nodeId) {
+  if (!graph || nodeId == null) return null;
+  return graph.getNodeById?.(Number(nodeId))
+    ?? graph.getNodeById?.(String(nodeId))
+    ?? (graph._nodes || []).find((node) => String(node?.id) === String(nodeId))
+    ?? null;
+}
+
+function findNodeByExecutionId(root, executionId) {
+  const ids = String(executionId ?? "").split(":").filter(Boolean);
+  if (!ids.length || !root) return null;
+  let graph = root.rootGraph || root;
+  for (const wrapperId of ids.slice(0, -1)) {
+    const wrapper = findGraphNodeDirect(graph, wrapperId);
+    if (!wrapper?.subgraph) return null;
+    graph = wrapper.subgraph;
+  }
+  return findGraphNodeDirect(graph, ids.at(-1));
+}
+
 function nodeById(nodeId) {
   if (nodeId === null || nodeId === undefined) return null;
-  return app.graph?.getNodeById?.(Number(nodeId)) ?? app.graph?.getNodeById?.(String(nodeId)) ?? null;
+  return findGraphNodeDirect(app.graph, nodeId) ?? findNodeByExecutionId(app.graph, nodeId);
 }
 
 function nodeWidget(node, field) {
   if (field === RESOLUTION_FIELD && isResolutionNode(node)) return resolutionWidget(node);
+  if (field === QGM_FIELD && isQuickGroupManagerNode(node)) return quickGroupManagerWidget(node);
   return (node?.widgets || []).find((widget) => widget.name === field) || null;
 }
 
@@ -299,6 +324,470 @@ function resolutionSlotState(node) {
   };
 }
 
+function isQuickGroupManagerNode(node) {
+  const classes = [
+    node?.comfyClass,
+    node?.type,
+    node?.constructor?.comfyClass,
+    node?.constructor?.nodeData?.name,
+  ];
+  return classes.includes(QGM_NODE_CLASS);
+}
+
+function isQuickGroupManagerWidget(node, widget) {
+  return isQuickGroupManagerNode(node) && widget?.name === QGM_FIELD;
+}
+
+function isRerouteNode(node) {
+  return node?.type === "Reroute" || node?.comfyClass === "Reroute";
+}
+
+function iterableItems(value) {
+  if (Array.isArray(value)) return value;
+  if (value && typeof value[Symbol.iterator] === "function") return [...value];
+  return [];
+}
+
+function graphEntries(root, { revisitShared = false } = {}) {
+  const start = root?.rootGraph || root;
+  if (!start) return [];
+  const entries = [];
+  const visited = new Set();
+  const walk = (graph, path, lineage) => {
+    if (!graph || lineage.has(graph)) return;
+    if (!revisitShared && visited.has(graph)) return;
+    visited.add(graph);
+    entries.push({ graph, path });
+    const nextLineage = new Set(lineage);
+    nextLineage.add(graph);
+    for (const wrapper of graph._nodes || []) {
+      if (wrapper?.subgraph) walk(wrapper.subgraph, [...path, wrapper], nextLineage);
+    }
+  };
+  walk(start, [], new Set());
+  return entries;
+}
+
+function nodeExecutionIds(node) {
+  if (!node?.graph || node.id == null) return [];
+  const root = node.graph.rootGraph || node.graph;
+  const matches = graphEntries(root, { revisitShared: true }).filter(({ graph }) => graph === node.graph);
+  const ids = matches.map(({ path }) => [...path.map((wrapper) => wrapper.id), node.id].join(":"));
+  return ids.length ? ids : [String(node.id)];
+}
+
+function qgmSlotNodeId(node) {
+  if (!node) return "";
+  if (node.graph === app.graph || !node.graph) return String(node.id);
+  return nodeExecutionIds(node)[0] || String(node.id);
+}
+
+function slotMatchesNode(slot, node) {
+  if (!slot || !node) return false;
+  if (String(slot.node_id) === String(node.id)) return true;
+  if (isQuickGroupManagerNode(node)) {
+    return nodeExecutionIds(node).includes(String(slot.node_id));
+  }
+  return false;
+}
+
+function qgmNormalizeColor(value) {
+  return typeof value === "string" && value.trim() ? value.trim().toLowerCase() : null;
+}
+
+function qgmNormalizeState(raw) {
+  const colors = [...new Set((Array.isArray(raw?.filter?.colors) ? raw.filter.colors : []).map(qgmNormalizeColor).filter(Boolean))];
+  const customColors = [...new Set((Array.isArray(raw?.filter?.customColors) ? raw.filter.customColors : []).map(qgmNormalizeColor).filter(Boolean))];
+  const rules = {};
+  if (raw?.rules && typeof raw.rules === "object" && !Array.isArray(raw.rules)) {
+    for (const [sourceId, phases] of Object.entries(raw.rules)) {
+      const enable = {};
+      const disable = {};
+      for (const [targetId, action] of Object.entries(phases?.enable || {})) {
+        if (action === "enable" || action === "disable") enable[String(targetId)] = action;
+      }
+      for (const [targetId, action] of Object.entries(phases?.disable || {})) {
+        if (action === "enable" || action === "disable") disable[String(targetId)] = action;
+      }
+      if (Object.keys(enable).length || Object.keys(disable).length) {
+        rules[String(sourceId)] = { enable, disable };
+      }
+    }
+  }
+  return {
+    version: 1,
+    offMode: raw?.offMode === "bypass" ? "bypass" : "mute",
+    filter: {
+      mode: raw?.filter?.mode === "selected" ? "selected" : "all",
+      colors,
+      customColors,
+      includeUncolored: Boolean(raw?.filter?.includeUncolored),
+    },
+    groupOrder: [...new Set((Array.isArray(raw?.groupOrder) ? raw.groupOrder : []).map(String))],
+    rules,
+  };
+}
+
+function qgmGroupMatchesFilter(group, filter) {
+  if (filter?.mode !== "selected") return true;
+  const color = qgmNormalizeColor(group?.color);
+  return color ? (filter.colors || []).includes(color) : Boolean(filter.includeUncolored);
+}
+
+function qgmIsGroupLike(value) {
+  return typeof value?.recomputeInsideNodes === "function";
+}
+
+function qgmIsNodeLike(value) {
+  return Boolean(value && !qgmIsGroupLike(value) && value.mode != null);
+}
+
+function qgmCollectGroupNodes(group, seenGroups = new Set(), seenNodes = new Set()) {
+  if (!group || seenGroups.has(group)) return [];
+  seenGroups.add(group);
+  const result = [];
+  const addNode = (candidate) => {
+    if (!qgmIsNodeLike(candidate) || seenNodes.has(candidate)) return;
+    seenNodes.add(candidate);
+    result.push(candidate);
+  };
+  for (const candidate of Array.isArray(group.nodes) ? group.nodes : []) addNode(candidate);
+  const children = [...iterableItems(group.children), ...iterableItems(group._children)];
+  for (const child of children) {
+    if (qgmIsGroupLike(child)) {
+      for (const nested of qgmCollectGroupNodes(child, seenGroups, seenNodes)) result.push(nested);
+    } else {
+      addNode(child);
+    }
+  }
+  return result;
+}
+
+function qgmRect(value) {
+  if (!value) return null;
+  const rect = [value[0] ?? value.x, value[1] ?? value.y, value[2] ?? value.width, value[3] ?? value.height].map(Number);
+  return rect.every(Number.isFinite) ? rect : null;
+}
+
+function qgmGeometricGroupNodes(group, graph) {
+  const bounds = qgmRect(group?._bounding);
+  if (!bounds) return [];
+  const graphNodes = iterableItems(graph?.nodes);
+  const nodes = graphNodes.length ? graphNodes : iterableItems(graph?._nodes);
+  return nodes.filter((candidate) => {
+    if (!qgmIsNodeLike(candidate)) return false;
+    const nodeBounds = qgmRect(candidate.boundingRect) || qgmRect([
+      candidate.pos?.[0], candidate.pos?.[1], candidate.size?.[0], candidate.size?.[1],
+    ]);
+    if (!nodeBounds) return false;
+    const centerX = nodeBounds[0] + nodeBounds[2] / 2;
+    const centerY = nodeBounds[1] + nodeBounds[3] / 2;
+    return centerX >= bounds[0] && centerX < bounds[0] + bounds[2]
+      && centerY >= bounds[1] && centerY < bounds[1] + bounds[3];
+  });
+}
+
+function qgmGraphGroups(node) {
+  const graph = node?.graph;
+  const groups = Array.isArray(graph?._groups) ? graph._groups.filter(Boolean) : [];
+  return groups.map((group) => {
+    let refreshFailed = false;
+    try {
+      group.recomputeInsideNodes?.();
+    } catch {
+      refreshFailed = true;
+    }
+    let nodes = qgmCollectGroupNodes(group);
+    if (!nodes.length) nodes = qgmGeometricGroupNodes(group, graph);
+    if (!nodes.length && refreshFailed && Array.isArray(group.nodes)) nodes = group.nodes;
+    return { raw: group, id: String(group.id), title: String(group.title || "未命名分组"), color: qgmNormalizeColor(group.color), nodes };
+  });
+}
+
+function qgmOrderedVisibleGroups(node) {
+  const state = qgmNormalizeState(node?.properties?.[QGM_PROPERTY]);
+  const groups = qgmGraphGroups(node);
+  const ids = groups.map((group) => group.id);
+  const live = new Set(ids);
+  const order = [];
+  for (const id of state.groupOrder) {
+    if (!order.includes(id)) order.push(id);
+  }
+  for (const id of ids) {
+    if (!order.includes(id)) order.push(id);
+  }
+  const reconciled = [...order.filter((id) => live.has(id)), ...order.filter((id) => !live.has(id))];
+  const rank = new Map(reconciled.map((id, index) => [id, index]));
+  const visible = groups
+    .filter((group) => qgmGroupMatchesFilter(group, state.filter))
+    .sort((a, b) => (rank.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b.id) ?? Number.MAX_SAFE_INTEGER));
+  return { state, visible, allGroups: groups };
+}
+
+function qgmControllableGroups(node) {
+  const { state, visible, allGroups } = qgmOrderedVisibleGroups(node);
+  const byId = new Map(allGroups.map((group) => [group.id, group]));
+  const controllable = [...visible];
+  const included = new Set(visible.map((group) => group.id));
+
+  for (const group of visible) {
+    const rule = state.rules?.[group.id];
+    if (!rule) continue;
+    for (const phase of ["enable", "disable"]) {
+      for (const targetId of Object.keys(rule[phase] || {})) {
+        const sid = String(targetId);
+        if (included.has(sid)) continue;
+        const target = byId.get(sid);
+        if (target) {
+          included.add(sid);
+          controllable.push(target);
+        }
+      }
+    }
+  }
+  return { state, visible, controllable, allGroups };
+}
+
+function quickGroupManagerSlotState(node) {
+  const { state, controllable } = qgmControllableGroups(node);
+  return {
+    version: 1,
+    offMode: state.offMode,
+    filter: state.filter,
+    groupOrder: state.groupOrder,
+    rules: state.rules,
+    groups: controllable.map((group) => ({
+      id: group.id,
+      title: group.title,
+      color: group.color,
+      nodes: (Array.isArray(group.nodes) ? group.nodes : [])
+        .filter((member) => member?.id != null)
+        .map((member) => {
+          const mode = Number(member.mode ?? QGM_MODE.ALWAYS);
+          return {
+            id: String(member.id),
+            mode: [QGM_MODE.ALWAYS, QGM_MODE.NEVER, QGM_MODE.BYPASS].includes(mode) ? mode : QGM_MODE.ALWAYS,
+          };
+        }),
+    })),
+  };
+}
+
+function quickGroupManagerWidget(node) {
+  return {
+    name: QGM_FIELD,
+    type: "quick_group_manager",
+    value: quickGroupManagerSlotState(node),
+    options: { serialize: false },
+  };
+}
+
+function collectInnerExecIds(subgraph, prefixParts, visited = new Set()) {
+  if (!subgraph || visited.has(subgraph)) return [];
+  visited.add(subgraph);
+  const ids = [];
+  for (const child of subgraph._nodes || []) {
+    if (!child || child === subgraph.inputNode || child === subgraph.outputNode || isRerouteNode(child)) continue;
+    const childPrefix = [...prefixParts, String(child.id)];
+    if (child.subgraph) {
+      ids.push(...collectInnerExecIds(child.subgraph, childPrefix, visited));
+    } else {
+      ids.push(childPrefix.join(":"));
+    }
+  }
+  return ids;
+}
+
+function traceSubgraphOutputSource(subgraph, outputSlotIndex, pathPrefix, visited = new Set()) {
+  const visitKey = `${pathPrefix.join(":")}:${outputSlotIndex}`;
+  if (!subgraph || visited.has(visitKey)) return null;
+  visited.add(visitKey);
+
+  const outputNode = subgraph.outputNode;
+  const linkId = outputNode?.slots?.[outputSlotIndex]?.linkIds?.[0]
+    ?? outputNode?.inputs?.[outputSlotIndex]?.link;
+  if (linkId == null) return null;
+  const link = subgraph.getLink?.(linkId);
+  if (!link) return null;
+
+  let originNode = findGraphNodeDirect(subgraph, link.origin_id);
+  let originSlot = Number(link.origin_slot ?? 0);
+
+  while (originNode && isRerouteNode(originNode)) {
+    const rerouteLinkId = originNode.inputs?.[0]?.link;
+    if (rerouteLinkId == null) return null;
+    const prevLink = subgraph.getLink?.(rerouteLinkId);
+    if (!prevLink) return null;
+    originNode = findGraphNodeDirect(subgraph, prevLink.origin_id);
+    originSlot = Number(prevLink.origin_slot ?? 0);
+  }
+  if (!originNode) return null;
+
+  if (originNode === subgraph.inputNode) {
+    return { kind: "passthrough", inputIndex: originSlot };
+  }
+  if (originNode.subgraph) {
+    const nested = traceSubgraphOutputSource(
+      originNode.subgraph,
+      originSlot,
+      [...pathPrefix, String(originNode.id)],
+      visited,
+    );
+    if (nested?.kind === "passthrough") {
+      return traceWrapperInputUpstream(originNode, nested.inputIndex, pathPrefix, visited);
+    }
+    return nested;
+  }
+  return { kind: "exec", source: [[...pathPrefix, String(originNode.id)].join(":"), originSlot] };
+}
+
+function traceWrapperInputUpstream(wrapperNode, inputSlotIndex, parentPathPrefix, visited = new Set()) {
+  const graph = wrapperNode?.graph;
+  const linkId = wrapperNode?.inputs?.[inputSlotIndex]?.link;
+  if (!graph || linkId == null) return null;
+  const link = graph.getLink?.(linkId);
+  if (!link) return null;
+
+  let originNode = findGraphNodeDirect(graph, link.origin_id);
+  let originSlot = Number(link.origin_slot ?? 0);
+
+  while (originNode && isRerouteNode(originNode)) {
+    const rerouteLinkId = originNode.inputs?.[0]?.link;
+    if (rerouteLinkId == null) return null;
+    const prevLink = graph.getLink?.(rerouteLinkId);
+    if (!prevLink) return null;
+    originNode = findGraphNodeDirect(graph, prevLink.origin_id);
+    originSlot = Number(prevLink.origin_slot ?? 0);
+  }
+  if (!originNode) return null;
+
+  if (originNode === graph.inputNode) {
+    return { kind: "passthrough", inputIndex: originSlot };
+  }
+  if (originNode.subgraph) {
+    const resolved = traceSubgraphOutputSource(
+      originNode.subgraph,
+      originSlot,
+      [...parentPathPrefix, String(originNode.id)],
+      visited,
+    );
+    if (resolved?.kind === "passthrough") {
+      return traceWrapperInputUpstream(originNode, resolved.inputIndex, parentPathPrefix, visited);
+    }
+    return resolved;
+  }
+  return { kind: "exec", source: [[...parentPathPrefix, String(originNode.id)].join(":"), originSlot] };
+}
+
+function isPrimitiveSerializable(value) {
+  return value === null || ["string", "number", "boolean"].includes(typeof value);
+}
+
+function buildGraphTopology(graph, config) {
+  const nodes = {};
+  const subgraphs = {};
+  const qgm_targets = {};
+
+  for (const { graph: currentGraph, path } of graphEntries(graph, { revisitShared: true })) {
+    const prefix = path.map((wrapper) => String(wrapper.id));
+    for (const node of currentGraph?._nodes || []) {
+      if (!node || node === currentGraph.inputNode || node === currentGraph.outputNode || isRerouteNode(node)) continue;
+      const execId = [...prefix, String(node.id)].join(":");
+
+      if (node.subgraph) {
+        const inner_nodes = collectInnerExecIds(node.subgraph, [...prefix, String(node.id)]);
+        const inputs = (node.inputs || []).map((input, idx) => {
+          const upstreamResult = traceWrapperInputUpstream(node, idx, prefix);
+          return {
+            name: String(input?.name || ""),
+            type: String(input?.type || "*"),
+            upstream: upstreamResult?.kind === "exec" ? upstreamResult.source : null,
+            passthrough_input_index: upstreamResult?.kind === "passthrough" ? upstreamResult.inputIndex : null,
+          };
+        });
+        const outputs = (node.outputs || []).map((output, idx) => {
+          const sourceResult = traceSubgraphOutputSource(node.subgraph, idx, [...prefix, String(node.id)]);
+          return {
+            name: String(output?.name || ""),
+            type: String(output?.type || "*"),
+            inner_source: sourceResult?.kind === "exec" ? sourceResult.source : null,
+            passthrough_input_index: sourceResult?.kind === "passthrough" ? sourceResult.inputIndex : null,
+          };
+        });
+        subgraphs[execId] = { wrapper_id: execId, inner_nodes, inputs, outputs };
+        continue;
+      }
+
+      const widgetsByName = new Map((node.widgets || []).filter((w) => w?.name).map((w) => [w.name, w]));
+      const inputs = (node.inputs || []).map((input) => {
+        const entry = {
+          name: String(input?.name || ""),
+          type: String(input?.type || "*"),
+        };
+        const widgetName = input?.widget?.name;
+        const widget = widgetName ? widgetsByName.get(widgetName) : null;
+        if (input?.link != null && widget && widget.options?.serialize !== false) {
+          let fallback = widget.value;
+          if (typeof widget.serializeValue === "function") {
+            try {
+              const serialized = widget.serializeValue(node, (node.widgets || []).indexOf(widget));
+              if (serialized !== undefined && !(serialized instanceof Promise)) fallback = serialized;
+            } catch { }
+          }
+          if (isPrimitiveSerializable(fallback)) {
+            entry.has_fallback = true;
+            entry.fallback = fallback;
+          }
+        }
+        return entry;
+      });
+      const outputs = (node.outputs || []).map((output) => ({
+        name: String(output?.name || ""),
+        type: String(output?.type || "*"),
+      }));
+      nodes[execId] = { inputs, outputs };
+    }
+  }
+
+  for (const slot of config?.slots || []) {
+    if (slot.type !== "quick_group_manager") continue;
+    const qgmNode = nodeById(slot.node_id);
+    if (!isQuickGroupManagerNode(qgmNode)) continue;
+    const { controllable } = qgmControllableGroups(qgmNode);
+    const targets = {};
+    for (const group of controllable) {
+      for (const member of group.nodes || []) {
+        if (member?.id == null) continue;
+        const memberId = String(member.id);
+        if (targets[memberId]) continue;
+        const execIds = nodeExecutionIds(member);
+        targets[memberId] = member.subgraph
+          ? { exec_ids: [], wrapper_ids: execIds }
+          : { exec_ids: execIds, wrapper_ids: [] };
+      }
+    }
+    qgm_targets[String(slot.node_id)] = targets;
+  }
+
+  return { nodes, subgraphs, qgm_targets };
+}
+
+function collectQgmManagedNodes(graph, config) {
+  const managed = new Set();
+  for (const slot of config?.slots || []) {
+    if (slot.type !== "quick_group_manager") continue;
+    const qgmNode = nodeById(slot.node_id);
+    if (!isQuickGroupManagerNode(qgmNode)) continue;
+    const { controllable } = qgmControllableGroups(qgmNode);
+    for (const group of controllable) {
+      for (const member of group.nodes || []) {
+        if (member && member.mode != null) managed.add(member);
+      }
+    }
+  }
+  return managed;
+}
+
 function isSubgraphNode(node) {
   return typeof node?.isSubgraphNode === "function" && node.isSubgraphNode();
 }
@@ -438,6 +927,7 @@ function isBindableWidget(node, widget) {
 
 function widgetLabel(node, widget) {
   if (isResolutionWidget(node, widget)) return "分辨率预设";
+  if (isQuickGroupManagerWidget(node, widget)) return "分组开关管理";
   const raw = String(widget.label ?? "").trim();
   const name = String(widget.name || "").toLowerCase();
   const nodeTitle = String(node?.title || "");
@@ -474,6 +964,7 @@ function widgetLabel(node, widget) {
 
 function widgetTypeName(widget, node) {
   if (isResolutionWidget(node, widget)) return "resolution";
+  if (isQuickGroupManagerWidget(node, widget)) return "quick_group_manager";
   if (isLoraWidget(node, widget)) return "lm_loras";
   if (isVaultWidget(node, widget)) return "pv_tiles";
   const name = String(widget.name || "").toLowerCase();
@@ -498,12 +989,16 @@ function widgetTypeName(widget, node) {
 }
 
 function slotForWidget(node, widget, collections) {
-  const leaves = slotLeafTargets(node, widget);
+  const isQgm = isQuickGroupManagerWidget(node, widget);
+  const leaves = isQgm
+    ? [{ node_id: qgmSlotNodeId(node), field: QGM_FIELD, node, widget }]
+    : slotLeafTargets(node, widget);
   if (!leaves.length) return null;
   const type = leafListType(leaves) || widgetTypeName(widget, node);
   const cols = ensureCollections(collections);
+  const resolvedNodeId = isQgm ? qgmSlotNodeId(node) : String(node.id);
   const slot = {
-    node_id: String(node.id),
+    node_id: resolvedNodeId,
     field: widget.name,
     label: String(widgetLabel(node, widget)),
     type,
@@ -537,7 +1032,7 @@ function slotForWidget(node, widget, collections) {
   } else if (type === "lm_loras") slot.default_val = loraEntries(widget);
   else if (type === "pv_tiles") slot.default_val = vaultTiles(widget);
   const targets = leaves.map(({ node_id, field }) => ({ node_id, field }));
-  if (!(targets.length === 1 && targets[0].node_id === String(node.id) && targets[0].field === widget.name)) {
+  if (!isQgm && !(targets.length === 1 && targets[0].node_id === resolvedNodeId && targets[0].field === widget.name)) {
     slot.targets = targets;
   }
   return slot;
@@ -561,7 +1056,12 @@ function normalizeConfig(graph) {
     seen.add(key);
     const leafType = leafListType(leaves);
     const resolution = isResolutionWidget(node, widget);
-    const resolvedType = resolution ? "resolution" : (leafType || slot.type || widgetTypeName(widget, node));
+    const quickGroup = isQuickGroupManagerWidget(node, widget);
+    const resolvedType = resolution
+      ? "resolution"
+      : quickGroup
+        ? "quick_group_manager"
+        : (leafType || slot.type || widgetTypeName(widget, node));
     const next = {
       ...slot,
       node_id: String(slot.node_id),
@@ -578,6 +1078,11 @@ function normalizeConfig(graph) {
         next.alignments = state.alignments;
         next.canvas_limits = state.canvas_limits;
       }
+    } else if (quickGroup) {
+      next.type = "quick_group_manager";
+      if (!collectingPrompt || !next.default_val || typeof next.default_val !== "object") {
+        next.default_val = quickGroupManagerSlotState(node);
+      }
     } else {
       if (leafType) next.type = leafType;
       if (next.type === "lm_loras") next.default_val = loraEntries(widget);
@@ -586,7 +1091,7 @@ function normalizeConfig(graph) {
     }
     if (next.type === "combo") next.options = widgetOptions(widget);
     const targets = leaves.map(({ node_id, field }) => ({ node_id, field }));
-    if (targets.length === 1 && targets[0].node_id === String(node.id) && targets[0].field === widget.name) {
+    if (quickGroup || (targets.length === 1 && targets[0].node_id === String(slot.node_id) && targets[0].field === widget.name)) {
       delete next.targets;
     } else {
       next.targets = targets;
@@ -675,7 +1180,7 @@ function setSlot(node, widget, enabled) {
   const config = configOf(app.graph);
   config.collections = ensureCollections(config.collections);
   const index = config.slots.findIndex(
-    (slot) => String(slot.node_id) === String(node.id) && slot.field === widget.name,
+    (slot) => slotMatchesNode(slot, node) && slot.field === widget.name,
   );
   if (enabled && index === -1) {
     const slot = slotForWidget(node, widget, config.collections);
@@ -721,8 +1226,20 @@ function isOutputNode(node) {
 
 function nodeMenuItems(node) {
   const config = peekConfig(app.graph);
-  const slots = (config?.slots || []).filter((slot) => String(slot.node_id) === String(node.id));
+  const slots = (config?.slots || []).filter((slot) => slotMatchesNode(slot, node));
   const submenu = [];
+  if (isQuickGroupManagerNode(node)) {
+    const bound = slots.some((slot) => slot.field === QGM_FIELD);
+    const { visible } = qgmOrderedVisibleGroups(node);
+    const count = visible.length;
+    submenu.push({
+      content: `${bound ? "✓" : "·"} 分组开关管理（${count} 个可见分组）`,
+      callback: () => {
+        const widget = quickGroupManagerWidget(node);
+        if (widget) setSlot(node, widget, !bound);
+      },
+    });
+  }
   if (isResolutionNode(node)) {
     const bound = slots.some((slot) => slot.field === RESOLUTION_FIELD);
     const state = resolutionState(node);
@@ -795,7 +1312,7 @@ function drawTargetBadge(ctx, cx, cy, size) {
 function drawBadge(node, ctx) {
   const config = peekConfig(app.graph);
   if (!config || !node || node.flags?.collapsed) return;
-  const bound = config.slots.some((slot) => String(slot.node_id) === String(node.id));
+  const bound = config.slots.some((slot) => slotMatchesNode(slot, node));
   const output = String(config.output_node_id) === String(node.id);
   if (!bound && !output) return;
 
@@ -848,7 +1365,10 @@ const DOM_BADGE_SVG = {
 function domBadgeState(nodeId) {
   const config = peekConfig(app.graph);
   if (!config) return null;
-  const bound = config.slots.some((slot) => String(slot.node_id) === String(nodeId));
+  const node = nodeById(nodeId);
+  const bound = node
+    ? config.slots.some((slot) => slotMatchesNode(slot, node))
+    : config.slots.some((slot) => String(slot.node_id) === String(nodeId));
   const output = String(config.output_node_id) === String(nodeId);
   if (!bound && !output) return null;
   const titles = [];
@@ -959,13 +1479,30 @@ async function postTemplate(customTitle = null) {
     config.display_title = customTitle;
   }
 
+  const managedNodes = collectQgmManagedNodes(graph, config);
+  const savedModes = new Map();
+  let graphTopology = {};
+
   collectingPrompt = true;
   let result;
   try {
+    for (const member of managedNodes) {
+      if (Number(member.mode ?? 0) !== QGM_MODE.ALWAYS) {
+        savedModes.set(member, member.mode);
+        member.mode = QGM_MODE.ALWAYS;
+      }
+    }
+    graphTopology = managedNodes.size || config.slots.some((slot) => slot.type === "quick_group_manager")
+      ? buildGraphTopology(graph, config)
+      : {};
+
     const promptFn = app.graphToPrompt?.bind(app) ?? nativeGraphToPrompt;
     if (!promptFn) throw new Error("ComfyUI 尚未准备好 graphToPrompt()");
     result = await promptFn(graph);
   } finally {
+    for (const [member, mode] of savedModes) {
+      member.mode = mode;
+    }
     collectingPrompt = false;
   }
   const apiPrompt = result?.output;
@@ -977,7 +1514,11 @@ async function postTemplate(customTitle = null) {
   const response = await api.fetchApi(SYNC_URL, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ api_prompt: apiPrompt, pocket_config: config }),
+    body: JSON.stringify({
+      api_prompt: apiPrompt,
+      pocket_config: config,
+      graph_topology: graphTopology,
+    }),
   });
   if (!response.ok) {
     throw new Error(`模板推送失败（HTTP ${response.status}）`);
@@ -1145,6 +1686,49 @@ function applyResolutionValue(node, value) {
   return true;
 }
 
+function applyQuickGroupManagerRemoteValue(node, value) {
+  if (!isQuickGroupManagerNode(node) || !value || typeof value !== "object") return false;
+  const targetGraph = node.graph;
+  if (!targetGraph) return false;
+
+  let changed = false;
+  const nextOffMode = value.offMode === "bypass" ? "bypass" : value.offMode === "mute" ? "mute" : null;
+  node.properties ||= {};
+  const propState = node.properties[QGM_PROPERTY] && typeof node.properties[QGM_PROPERTY] === "object"
+    ? node.properties[QGM_PROPERTY]
+    : (node.properties[QGM_PROPERTY] = {});
+  if (nextOffMode && propState.offMode !== nextOffMode) {
+    propState.offMode = nextOffMode;
+    changed = true;
+  }
+
+  for (const group of Array.isArray(value.groups) ? value.groups : []) {
+    for (const member of Array.isArray(group?.nodes) ? group.nodes : []) {
+      if (member?.id == null) continue;
+      const mode = Number(member.mode);
+      if (![QGM_MODE.ALWAYS, QGM_MODE.NEVER, QGM_MODE.BYPASS].includes(mode)) continue;
+      const targetNode = findGraphNodeDirect(targetGraph, member.id);
+      if (!targetNode) continue;
+      if (Number(targetNode.mode ?? QGM_MODE.ALWAYS) !== mode) {
+        targetNode.mode = mode;
+        changed = true;
+      }
+    }
+  }
+
+  if (changed) {
+    for (const refresh of node._aaaliceQuickGroupControlRefreshes || []) {
+      try {
+        refresh();
+      } catch { }
+    }
+    targetGraph.change?.();
+    targetGraph.setDirtyCanvas?.(true, true);
+    api.dispatchEvent?.(new CustomEvent("graphChanged"));
+  }
+  return changed;
+}
+
 function applyRemoteValue(nodeId, field, value) {
   const config = peekConfig(app.graph);
   if (!config) return false;
@@ -1156,6 +1740,9 @@ function applyRemoteValue(nodeId, field, value) {
   if (!node) return false;
   if (slot.type === "resolution" && field === RESOLUTION_FIELD && isResolutionNode(node)) {
     return applyResolutionValue(node, value);
+  }
+  if (slot.type === "quick_group_manager" && field === QGM_FIELD && isQuickGroupManagerNode(node)) {
+    return applyQuickGroupManagerRemoteValue(node, value);
   }
   const widget = nodeWidget(node, field);
   if (!widget || isWidgetConnected(node, widget)) return false;
@@ -1243,6 +1830,7 @@ function shortSlotType(type) {
       lm_loras: "LoRA",
       pv_tiles: "磁贴",
       resolution: "分辨率",
+      quick_group_manager: "分组",
     }[type] || "参数"
   );
 }
@@ -1947,7 +2535,7 @@ function installAppHooks() {
     nativeGraphToPrompt = app.graphToPrompt.bind(app);
     app.graphToPrompt = async function (graph, ...args) {
       const target = graph ?? app.graph;
-      commitConfig(target);
+      if (!collectingPrompt) commitConfig(target);
       return await nativeGraphToPrompt(target, ...args);
     };
   }

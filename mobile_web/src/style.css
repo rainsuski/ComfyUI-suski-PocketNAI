@@ -3768,3 +3768,231 @@ a {
 .pocket-divider.in-collection {
   margin: 2px 0;
 }
+
+/* 新增: QuickGroupManager 分组开关卡片 */
+.qgm-panel {
+  padding-bottom: 14px;
+}
+
+.qgm-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-top: 10px;
+}
+
+.qgm-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.qgm-summary {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 550;
+}
+
+.qgm-mode-switch {
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--inset-1);
+}
+
+.qgm-mode-switch button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 620;
+  white-space: nowrap;
+  transition:
+    background 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease;
+}
+
+.qgm-mode-switch button.active {
+  border-color: rgba(var(--accent-rgb), 0.28);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.qgm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.qgm-row {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 10px;
+  min-height: 46px;
+  padding: 9px 11px;
+  border: 1px solid rgba(var(--surface-rgb), 0.07);
+  border-radius: 13px;
+  background: var(--inset-1);
+  color: var(--text);
+  text-align: left;
+  transition:
+    background 150ms ease,
+    border-color 150ms ease,
+    opacity 150ms ease;
+}
+
+.qgm-row:active:not(:disabled) {
+  background: rgba(var(--surface-rgb), 0.06);
+}
+
+.qgm-row.is-enabled {
+  border-color: rgba(var(--ok-rgb), 0.22);
+}
+
+.qgm-row.is-mixed {
+  border-color: rgba(var(--warn-rgb), 0.26);
+}
+
+.qgm-row.is-disabled {
+  opacity: 0.72;
+}
+
+.qgm-row:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.qgm-color-dot {
+  flex: 0 0 auto;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(var(--surface-rgb), 0.16);
+}
+
+.qgm-color-dot.uncolored {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--faint);
+}
+
+.qgm-row-main {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+.qgm-row-title {
+  overflow: hidden;
+  color: var(--text-strong);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qgm-rule-badge {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border: 1px solid rgba(var(--violet-rgb), 0.25);
+  border-radius: 999px;
+  background: rgba(var(--violet-rgb), 0.1);
+  color: var(--violet);
+  font-size: 9.5px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
+
+.qgm-row-right {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.qgm-status-tag {
+  color: var(--faint);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.qgm-status-tag.is-enabled {
+  color: var(--ok);
+}
+
+.qgm-status-tag.is-mixed {
+  color: var(--warn);
+}
+
+.qgm-pill-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 40px;
+  height: 22px;
+  padding: 2px;
+  border: 1px solid rgba(var(--surface-rgb), 0.1);
+  border-radius: 999px;
+  background: rgba(var(--surface-rgb), 0.05);
+  transition:
+    background 160ms ease,
+    border-color 160ms ease;
+}
+
+.qgm-pill-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--text-dim);
+  transition:
+    transform 160ms ease,
+    background 160ms ease;
+}
+
+.qgm-pill-switch.is-on {
+  border-color: rgba(var(--ok-rgb), 0.36);
+  background: rgba(var(--ok-rgb), 0.2);
+}
+
+.qgm-pill-switch.is-on .qgm-pill-thumb {
+  background: var(--ok);
+  transform: translateX(18px);
+}
+
+.qgm-pill-switch.is-mixed {
+  border-color: rgba(var(--warn-rgb), 0.36);
+  background: rgba(var(--warn-rgb), 0.16);
+}
+
+.qgm-pill-switch.is-mixed .qgm-pill-thumb {
+  background: var(--warn);
+  transform: translateX(9px);
+}
+
+.qgm-error-note {
+  margin: 0;
+  padding: 7px 10px;
+  border: 1px solid rgba(var(--danger-rgb), 0.25);
+  border-radius: 10px;
+  background: rgba(var(--danger-rgb), 0.08);
+  color: var(--danger);
+  font-size: 11px;
+  line-height: 1.45;
+}

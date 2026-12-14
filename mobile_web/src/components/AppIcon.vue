@@ -108,6 +108,23 @@ const ICONS = {
     ["circle", { cx: 9, cy: 17, r: 1.1, fill: "currentColor", stroke: "none" }],
     ["circle", { cx: 15, cy: 17, r: 1.1, fill: "currentColor", stroke: "none" }],
   ],
+  layers: [
+    ["path", { d: "m12 3.8 8.2 4.4L12 12.6 3.8 8.2z" }],
+    ["path", { d: "m3.8 12.2 8.2 4.4 8.2-4.4" }],
+    ["path", { d: "m3.8 16.2 8.2 4.4 8.2-4.4" }],
+  ],
+  volumeOff: [
+    ["path", { d: "M11 5.5 6.8 9H3.8v6h3L11 18.5z" }],
+    ["path", { d: "m21 9-5 6M16 9l5 6" }],
+  ],
+  skipForward: [
+    ["path", { d: "m5.5 5.5 9 6.5-9 6.5z" }],
+    ["path", { d: "M18.5 5.5v13" }],
+  ],
+  link: [
+    ["path", { d: "M10 13.5a4.2 4.2 0 0 0 6 0l2.2-2.2a4.2 4.2 0 0 0-6-6L11 6.5" }],
+    ["path", { d: "M14 10.5a4.2 4.2 0 0 0-6 0L5.8 12.7a4.2 4.2 0 0 0 6 6L13 17.5" }],
+  ],
 };
 
 export default {

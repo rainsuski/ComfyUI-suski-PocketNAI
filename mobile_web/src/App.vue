@@ -6,7 +6,12 @@ import AppIcon from "./components/AppIcon.vue";
 import GallerySheet from "./components/GallerySheet.vue";
 import PromptToolbar from "./components/PromptToolbar.vue";
 import PromptVaultSheet from "./components/PromptVaultSheet.vue";
+import QuickGroupManagerCard from "./components/QuickGroupManagerCard.vue";
 import WorkflowSwitcher from "./components/WorkflowSwitcher.vue";
+import {
+  cloneQuickGroupSlotState,
+  normalizeQuickGroupSlotState,
+} from "./integrations/quickGroupManager.js";
 import {
   ApiError,
   applySlots,
@@ -44,7 +49,7 @@ import { fetchTags, readTagCache, writeTagCache } from "./tags.js";
 const PROMPT_TYPES = new Set(["prompt", "negative"]);
 const LIST_TYPES = new Set(["lm_loras", "pv_tiles"]);
 const MAIN_GROUP_TYPES = new Set(["prompt", "negative", "lm_loras", "pv_tiles"]);
-const RICH_SLOT_TYPES = new Set(["prompt", "negative", "lm_loras", "pv_tiles"]);
+const RICH_SLOT_TYPES = new Set(["prompt", "negative", "lm_loras", "pv_tiles", "quick_group_manager"]);
 const DEFAULT_COLLECTION_ID = "advanced";
 const DEFAULT_COLLECTION_TITLE = "高级参数";
 const RESOLUTION_ALIGNMENTS = [8, 16, 32, 64];
@@ -478,6 +483,7 @@ function defaultValue(slot) {
   if (slot.type === "lm_loras") return readLoraList(slot);
   if (slot.type === "pv_tiles") return readTileList(slot);
   if (slot.type === "resolution") return normalizeResolution(slot, value);
+  if (slot.type === "quick_group_manager") return normalizeQuickGroupSlotState(value);
   if (["seed", "slider", "number"].includes(slot.type)) return value ?? 0;
   if (slot.type === "combo" && Array.isArray(slot.options) && slot.options.length) {
     const match = slot.options.find((option) => String(option) === String(value));
@@ -697,6 +703,9 @@ function setValue(key, value) {
 
 function isWritableValue(slot, value) {
   if (slot.type === "lm_loras" || slot.type === "pv_tiles") return Array.isArray(value);
+  if (slot.type === "quick_group_manager") {
+    return Boolean(value && typeof value === "object" && Array.isArray(value.groups));
+  }
   if (slot.type === "resolution") {
     return Boolean(
       value
@@ -753,6 +762,9 @@ async function flushSlotWrite(key) {
         if (!isWritableValue(slot, value)) break;
         const result = await applySlots({ [slot.node_id]: { [slot.field]: outgoingSlotValue(slot, value) } });
         if (result?.updated_at) state.updatedAt = result.updated_at;
+        if (!writePending.has(key) && slot.type === "quick_group_manager") {
+          dirtyKeys.delete(key);
+        }
       } while (writePending.has(key));
     } catch (error) {
       handleWriteError(error);
@@ -894,6 +906,7 @@ function typeLabel(type) {
       lm_loras: "LoRA",
       pv_tiles: "磁贴",
       resolution: "分辨率",
+      quick_group_manager: "分组",
     }[type] || "参数"
   );
 }
@@ -924,6 +937,7 @@ function slotLabel(slot) {
   if (!generic) return label;
   if (slot?.type === "negative" || /负面|negative/i.test(nodeTitle)) return "负面提示词";
   if (slot?.type === "prompt" || /正面|positive/i.test(nodeTitle)) return "正面提示词";
+  if (slot?.type === "quick_group_manager" && (!label || label === slot?.field)) return "分组开关管理";
   if (nodeTitle && !/^clip\s*text\s*encode/i.test(nodeTitle)) return nodeTitle;
   return label || slot?.field || "";
 }
@@ -942,6 +956,8 @@ function collectSlots() {
       }));
     } else if (slot.type === "pv_tiles") {
       value = Array.isArray(value) ? value : [];
+    } else if (slot.type === "quick_group_manager") {
+      value = cloneQuickGroupSlotState(value);
     } else if (slot.type === "resolution") {
       value = normalizeResolution(slot, value);
     } else if (["seed", "slider", "number"].includes(slot.type)) {
@@ -2126,6 +2142,22 @@ onBeforeUnmount(() => {
             <span v-if="item.divider.label">{{ item.divider.label }}</span>
           </div>
 
+          <section v-else-if="item.slot.type === 'quick_group_manager'" class="field-card panel qgm-panel">
+            <div class="field-head">
+              <div class="field-heading">
+                <span class="field-glyph" aria-hidden="true">
+                  <AppIcon name="layers" :size="13" />
+                </span>
+                <label>{{ slotLabel(item.slot) }}</label>
+              </div>
+              <span class="field-type">{{ typeLabel(item.slot.type) }}</span>
+            </div>
+            <QuickGroupManagerCard
+              :model-value="values[slotKey(item.slot)]"
+              @update:model-value="setValue(slotKey(item.slot), $event)"
+              @error="onQuickGroupError"
+            />
+          </section>
           <section v-else-if="item.slot.type === 'lm_loras'" class="field-card panel lora-panel">
             <div class="field-head">
               <div class="field-heading">
@@ -2478,7 +2510,24 @@ onBeforeUnmount(() => {
               </div>
 
               <div v-else-if="isRichSlot(item.slot)" class="collection-rich-slot">
-                <template v-if="item.slot.type === 'lm_loras'">
+                <template v-if="item.slot.type === 'quick_group_manager'">
+                  <div class="field-head">
+                    <div class="field-heading">
+                      <span class="field-glyph" aria-hidden="true">
+                        <AppIcon name="layers" :size="13" />
+                      </span>
+                      <label>{{ slotLabel(item.slot) }}</label>
+                    </div>
+                    <span class="field-type">{{ typeLabel(item.slot.type) }}</span>
+                  </div>
+                  <QuickGroupManagerCard
+                    :model-value="values[slotKey(item.slot)]"
+                    @update:model-value="setValue(slotKey(item.slot), $event)"
+                    @error="onQuickGroupError"
+                  />
+                </template>
+
+                <template v-else-if="item.slot.type === 'lm_loras'">
                   <div class="field-head">
                     <div class="field-heading">
                       <span class="field-glyph" aria-hidden="true">

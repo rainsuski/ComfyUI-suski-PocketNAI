@@ -77,6 +77,7 @@ SLOT_TYPES = {
     "lm_loras",
     "pv_tiles",
     "resolution",
+    "quick_group_manager",
 }
 EPHEMERAL_SLOT_TYPES = {"prompt", "negative", "pv_tiles"}
 RESOLUTION_ALIGNMENTS = (8, 16, 32, 64)
@@ -90,6 +91,7 @@ INTEGRATION_ROUTES = {
 _state = {
     "api_prompt": None,
     "config": None,
+    "graph_topology": {},
     "updated_at": None,
 }
 _state_lock = threading.RLock()
@@ -347,6 +349,441 @@ def _default_resolution_state() -> dict:
     }
 
 
+def _normalize_qgm_state(value) -> dict:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            raise ValueError("分组管理状态必须是 JSON 对象") from None
+    if not isinstance(value, dict):
+        value = {}
+
+    off_mode = "bypass" if value.get("offMode") == "bypass" else "mute"
+
+    raw_filter = value.get("filter") if isinstance(value.get("filter"), dict) else {}
+    colors = []
+    seen_colors = set()
+    for item in raw_filter.get("colors") or []:
+        if isinstance(item, str) and item.strip():
+            c = item.strip().lower()
+            if c not in seen_colors:
+                seen_colors.add(c)
+                colors.append(c)
+    custom_colors = []
+    seen_custom = set()
+    for item in raw_filter.get("customColors") or []:
+        if isinstance(item, str) and item.strip():
+            c = item.strip().lower()
+            if c not in seen_custom:
+                seen_custom.add(c)
+                custom_colors.append(c)
+    qgm_filter = {
+        "mode": "selected" if raw_filter.get("mode") == "selected" else "all",
+        "colors": colors,
+        "customColors": custom_colors,
+        "includeUncolored": bool(raw_filter.get("includeUncolored", False)),
+    }
+
+    group_order = []
+    seen_order = set()
+    for gid in value.get("groupOrder") or []:
+        sid = str(gid)
+        if sid not in seen_order:
+            seen_order.add(sid)
+            group_order.append(sid)
+
+    rules = {}
+    if isinstance(value.get("rules"), dict):
+        for source_id, phases in value["rules"].items():
+            if not isinstance(phases, dict):
+                continue
+            cleaned_phases = {}
+            for phase_name in ("enable", "disable"):
+                phase_map = {}
+                raw_phase = phases.get(phase_name)
+                if isinstance(raw_phase, dict):
+                    for target_id, action in raw_phase.items():
+                        if action in {"enable", "disable"}:
+                            phase_map[str(target_id)] = action
+                cleaned_phases[phase_name] = phase_map
+            if cleaned_phases["enable"] or cleaned_phases["disable"]:
+                rules[str(source_id)] = cleaned_phases
+
+    groups = []
+    seen_groups = set()
+    if isinstance(value.get("groups"), list):
+        for raw_group in value["groups"]:
+            if not isinstance(raw_group, dict) or raw_group.get("id") is None:
+                continue
+            gid = str(raw_group["id"])
+            if gid in seen_groups:
+                continue
+            seen_groups.add(gid)
+            color = raw_group.get("color")
+            color = (
+                color.strip().lower()
+                if isinstance(color, str) and color.strip()
+                else None
+            )
+            nodes = []
+            seen_nodes = set()
+            if isinstance(raw_group.get("nodes"), list):
+                for raw_member in raw_group["nodes"]:
+                    if not isinstance(raw_member, dict) or raw_member.get("id") is None:
+                        continue
+                    nid = str(raw_member["id"])
+                    if nid in seen_nodes:
+                        continue
+                    seen_nodes.add(nid)
+                    try:
+                        mode = int(raw_member.get("mode", 0))
+                    except (TypeError, ValueError, OverflowError):
+                        mode = 0
+                    if mode not in {0, 2, 4}:
+                        mode = 0
+                    nodes.append({"id": nid, "mode": mode})
+            groups.append(
+                {
+                    "id": gid,
+                    "title": str(raw_group.get("title") or "未命名分组")[:120],
+                    "color": color,
+                    "nodes": nodes,
+                }
+            )
+
+    return {
+        "version": 1,
+        "offMode": off_mode,
+        "filter": qgm_filter,
+        "groupOrder": group_order,
+        "rules": rules,
+        "groups": groups,
+    }
+
+
+def _clean_topology(raw) -> dict:
+    if not isinstance(raw, dict):
+        return {"nodes": {}, "subgraphs": {}, "qgm_targets": {}}
+
+    nodes = {}
+    if isinstance(raw.get("nodes"), dict):
+        for exec_id, meta in raw["nodes"].items():
+            if not isinstance(meta, dict):
+                continue
+            inputs = []
+            for item in meta.get("inputs") or []:
+                if not isinstance(item, dict):
+                    continue
+                entry = {
+                    "name": str(item.get("name") or ""),
+                    "type": str(item.get("type") or "*"),
+                }
+                if item.get("has_fallback"):
+                    entry["has_fallback"] = True
+                    entry["fallback"] = copy.deepcopy(item.get("fallback"))
+                inputs.append(entry)
+            outputs = []
+            for item in meta.get("outputs") or []:
+                if not isinstance(item, dict):
+                    continue
+                outputs.append(
+                    {
+                        "name": str(item.get("name") or ""),
+                        "type": str(item.get("type") or "*"),
+                    }
+                )
+            nodes[str(exec_id)] = {"inputs": inputs, "outputs": outputs}
+
+    subgraphs = {}
+    if isinstance(raw.get("subgraphs"), dict):
+        for wrapper_id, sg in raw["subgraphs"].items():
+            if not isinstance(sg, dict):
+                continue
+            inner_nodes = [str(nid) for nid in (sg.get("inner_nodes") or [])]
+            inputs = []
+            for item in sg.get("inputs") or []:
+                if not isinstance(item, dict):
+                    continue
+                upstream = item.get("upstream")
+                if (
+                    isinstance(upstream, list)
+                    and len(upstream) == 2
+                    and isinstance(upstream[1], int)
+                ):
+                    upstream = [str(upstream[0]), upstream[1]]
+                else:
+                    upstream = None
+                inputs.append(
+                    {
+                        "name": str(item.get("name") or ""),
+                        "type": str(item.get("type") or "*"),
+                        "upstream": upstream,
+                        "passthrough_input_index": item.get("passthrough_input_index")
+                        if isinstance(item.get("passthrough_input_index"), int)
+                        else None,
+                    }
+                )
+            outputs = []
+            for item in sg.get("outputs") or []:
+                if not isinstance(item, dict):
+                    continue
+                inner_source = item.get("inner_source")
+                if (
+                    isinstance(inner_source, list)
+                    and len(inner_source) == 2
+                    and isinstance(inner_source[1], int)
+                ):
+                    inner_source = [str(inner_source[0]), inner_source[1]]
+                else:
+                    inner_source = None
+                outputs.append(
+                    {
+                        "name": str(item.get("name") or ""),
+                        "type": str(item.get("type") or "*"),
+                        "inner_source": inner_source,
+                        "passthrough_input_index": item.get("passthrough_input_index")
+                        if isinstance(item.get("passthrough_input_index"), int)
+                        else None,
+                    }
+                )
+            subgraphs[str(wrapper_id)] = {
+                "wrapper_id": str(wrapper_id),
+                "inner_nodes": inner_nodes,
+                "inputs": inputs,
+                "outputs": outputs,
+            }
+
+    qgm_targets = {}
+    if isinstance(raw.get("qgm_targets"), dict):
+        for slot_node_id, mapping in raw["qgm_targets"].items():
+            if not isinstance(mapping, dict):
+                continue
+            cleaned_map = {}
+            for member_id, target in mapping.items():
+                if not isinstance(target, dict):
+                    continue
+                cleaned_map[str(member_id)] = {
+                    "exec_ids": [str(eid) for eid in (target.get("exec_ids") or [])],
+                    "wrapper_ids": [
+                        str(wid) for wid in (target.get("wrapper_ids") or [])
+                    ],
+                }
+            qgm_targets[str(slot_node_id)] = cleaned_map
+
+    return {"nodes": nodes, "subgraphs": subgraphs, "qgm_targets": qgm_targets}
+
+
+def _find_bypass_input_slot(
+    inputs_meta: list,
+    outputs_meta: list,
+    out_idx: int,
+    available_inputs: dict | None = None,
+):
+    if not inputs_meta:
+        return None
+    if not (0 <= out_idx < len(outputs_meta)):
+        return inputs_meta[0] if len(inputs_meta) == 1 else None
+
+    out_meta = outputs_meta[out_idx]
+    out_type = str(out_meta.get("type") or "*")
+    out_name = str(out_meta.get("name") or "").strip().lower()
+
+    def is_compat(in_type: str) -> bool:
+        return in_type == out_type or in_type == "*" or out_type == "*"
+
+    def is_linked(in_name: str) -> bool:
+        if available_inputs is None:
+            return True
+        return _is_link(available_inputs.get(in_name))
+
+    # 1. 优先匹配端口名与类型完全一致的输入（如 ControlNetApplyAdvanced 的 positive/negative）
+    if out_name:
+        for item in inputs_meta:
+            if str(item.get("name") or "").strip().lower() == out_name and is_compat(
+                str(item.get("type") or "*")
+            ):
+                return item
+
+    # 2. 按同类型顺序匹配第 K 个输出 -> 第 K 个同类型输入
+    exact_type_inputs = [
+        item for item in inputs_meta if str(item.get("type") or "*") == out_type
+    ]
+    if exact_type_inputs:
+        ordinal = sum(
+            1
+            for idx in range(out_idx)
+            if str(outputs_meta[idx].get("type") or "*") == out_type
+        )
+        if ordinal < len(exact_type_inputs):
+            return exact_type_inputs[ordinal]
+
+    # 3. 回退到首个已连接的兼容类型输入
+    for item in inputs_meta:
+        if is_compat(str(item.get("type") or "*")) and is_linked(
+            str(item.get("name") or "")
+        ):
+            return item
+    for item in inputs_meta:
+        if is_compat(str(item.get("type") or "*")):
+            return item
+    return None
+
+
+def _compile_prompt_with_groups(
+    prompt: dict, topology: dict, config: dict, slots_data: dict
+) -> None:
+    qgm_slots = [
+        slot
+        for slot in (config or {}).get("slots", [])
+        if slot.get("type") == "quick_group_manager"
+    ]
+    if not qgm_slots:
+        return
+
+    topology = topology if isinstance(topology, dict) else {}
+    nodes_meta = topology.get("nodes") or {}
+    subgraphs = topology.get("subgraphs") or {}
+    qgm_targets = topology.get("qgm_targets") or {}
+
+    exec_modes: dict[str, int] = {}
+    wrapper_modes: dict[str, int] = {}
+
+    for slot in qgm_slots:
+        node_id = slot["node_id"]
+        field = slot["field"]
+        supplied = (
+            isinstance(slots_data.get(node_id), dict) and field in slots_data[node_id]
+        )
+        raw_state = slots_data[node_id][field] if supplied else slot.get("default_val")
+        state = _normalize_qgm_state(raw_state)
+        target_map = qgm_targets.get(node_id) or {}
+
+        for group in state["groups"]:
+            for member in group["nodes"]:
+                member_id = member["id"]
+                mode = member["mode"]
+                target = target_map.get(member_id)
+                if target:
+                    for eid in target.get("exec_ids") or []:
+                        exec_modes[eid] = mode
+                    for wid in target.get("wrapper_ids") or []:
+                        wrapper_modes[wid] = mode
+                elif member_id in prompt:
+                    exec_modes[member_id] = mode
+                elif member_id in subgraphs:
+                    wrapper_modes[member_id] = mode
+
+    removed_nodes = {nid for nid, mode in exec_modes.items() if mode in (2, 4)}
+    bypassed_wrappers: list[tuple[str, dict]] = []
+    wrapper_inner_sets: dict[str, set[str]] = {
+        wid: set(sg.get("inner_nodes") or []) for wid, sg in subgraphs.items()
+    }
+
+    # 由外层到内层排序 Subgraph 包装节点
+    for wid, w_mode in sorted(
+        wrapper_modes.items(), key=lambda item: (item[0].count(":"), len(item[0]))
+    ):
+        if w_mode not in (2, 4):
+            continue
+        sg = subgraphs.get(wid)
+        if not sg:
+            continue
+        for inner_id in sg.get("inner_nodes") or []:
+            removed_nodes.add(inner_id)
+            if w_mode == 2:
+                exec_modes[inner_id] = 2
+        if w_mode == 4:
+            bypassed_wrappers.append((wid, sg))
+
+    if not removed_nodes and not bypassed_wrappers:
+        return
+
+    def resolve_link(
+        src_node_id: str, src_slot_idx: int, consumer_id: str, visited: set
+    ):
+        visit_key = (src_node_id, src_slot_idx)
+        if visit_key in visited:
+            return None
+        next_visited = visited | {visit_key}
+
+        # 1. 若源节点位于某个“对当前消费节点而言处于外层且被旁路的 Subgraph”内，则从该子图外部输入旁路穿过
+        for wid, sg in bypassed_wrappers:
+            if consumer_id in wrapper_inner_sets.get(wid, ()):
+                continue
+            sg_outputs = sg.get("outputs") or []
+            sg_inputs = sg.get("inputs") or []
+            for out_idx, out_meta in enumerate(sg_outputs):
+                inner_src = out_meta.get("inner_source")
+                if inner_src == [src_node_id, src_slot_idx]:
+                    matched_in = _find_bypass_input_slot(sg_inputs, sg_outputs, out_idx)
+                    if matched_in and matched_in.get("upstream"):
+                        up_id, up_slot = matched_in["upstream"]
+                        return resolve_link(
+                            str(up_id), int(up_slot), consumer_id, next_visited
+                        )
+                    return None
+
+        src_mode = exec_modes.get(src_node_id, 0)
+        if src_mode == 2:
+            return None
+
+        if src_mode == 4:
+            node_meta = nodes_meta.get(src_node_id)
+            prompt_node = prompt.get(src_node_id)
+            if not isinstance(node_meta, dict) or not isinstance(prompt_node, dict):
+                return None
+            prompt_inputs = prompt_node.get("inputs") or {}
+            matched_in = _find_bypass_input_slot(
+                node_meta.get("inputs") or [],
+                node_meta.get("outputs") or [],
+                src_slot_idx,
+                available_inputs=prompt_inputs,
+            )
+            if not matched_in:
+                return None
+            upstream = prompt_inputs.get(matched_in.get("name"))
+            if _is_link(upstream):
+                return resolve_link(
+                    str(upstream[0]), int(upstream[1]), consumer_id, next_visited
+                )
+            return None
+
+        if src_node_id in removed_nodes:
+            return None
+        return [src_node_id, src_slot_idx]
+
+    for node_id in list(prompt.keys()):
+        if node_id in removed_nodes:
+            continue
+        node = prompt.get(node_id)
+        if not isinstance(node, dict):
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+
+        node_meta = nodes_meta.get(node_id) or {}
+        fallback_map = {
+            item.get("name"): item.get("fallback")
+            for item in (node_meta.get("inputs") or [])
+            if isinstance(item, dict) and item.get("has_fallback")
+        }
+
+        for input_name, val in list(inputs.items()):
+            if not _is_link(val):
+                continue
+            resolved = resolve_link(str(val[0]), int(val[1]), node_id, set())
+            if resolved is not None:
+                inputs[input_name] = resolved
+            elif input_name in fallback_map:
+                inputs[input_name] = copy.deepcopy(fallback_map[input_name])
+            else:
+                del inputs[input_name]
+
+    for node_id in removed_nodes:
+        prompt.pop(node_id, None)
+
+
 def _clean_targets(value):
     if not isinstance(value, list):
         return None
@@ -389,6 +826,8 @@ def _plain_slot_value(slot: dict, value):
             return _normalize_resolution_state(value)
         except ValueError:
             return _default_resolution_state()
+    if slot["type"] == "quick_group_manager":
+        return _normalize_qgm_state(value)
     return value
 
 
@@ -561,8 +1000,13 @@ def _clean_slot(raw: dict, valid_cids: set, default_cid: str) -> dict:
         slot["canvas_limits"] = _clean_resolution_choices(
             limits_value, RESOLUTION_CANVAS_LIMITS, RESOLUTION_CANVAS_LIMITS
         )
+    if slot_type == "quick_group_manager":
+        try:
+            slot["default_val"] = _normalize_qgm_state(raw.get("default_val"))
+        except ValueError:
+            slot["default_val"] = _normalize_qgm_state({})
     targets = _clean_targets(raw.get("targets"))
-    if targets:
+    if targets and slot_type != "quick_group_manager":
         slot["targets"] = targets
     return slot
 
@@ -670,6 +1114,9 @@ def _coerce_value(slot: dict, value):
     if slot_type == "resolution":
         return _coerce_resolution_json(value)
 
+    if slot_type == "quick_group_manager":
+        return _normalize_qgm_state(value)
+
     if slot_type in {"seed", "slider", "number"}:
         if isinstance(value, bool) or value is None or value == "":
             raise ValueError(f"{slot['label']} 必须是数字")
@@ -757,6 +1204,8 @@ def _inject_slots(
 ) -> list:
     skipped = []
     for slot in config["slots"]:
+        if slot.get("type") == "quick_group_manager":
+            continue
         node_id = slot["node_id"]
         field = slot["field"]
         supplied = (
@@ -921,13 +1370,23 @@ class WorkflowStore:
         )
 
     @classmethod
-    def save(cls, title: str, api_prompt: dict, config: dict, updated_at: str) -> str:
+    def save(
+        cls,
+        title: str,
+        api_prompt: dict,
+        config: dict,
+        updated_at: str,
+        graph_topology: dict | None = None,
+    ) -> str:
         file_id = cls._safe_id(title)
         payload = {
             "id": file_id,
             "title": str(title or config.get("display_title") or file_id)[:120],
             "api_prompt": api_prompt,
             "pocket_config": config,
+            "graph_topology": graph_topology
+            if isinstance(graph_topology, dict)
+            else {},
             "updated_at": updated_at,
         }
         with cls.lock:
@@ -1005,6 +1464,9 @@ class WorkflowStore:
             "title": str(data.get("title") or config["display_title"])[:120],
             "api_prompt": api_prompt,
             "pocket_config": config,
+            "graph_topology": data.get("graph_topology")
+            if isinstance(data.get("graph_topology"), dict)
+            else {},
             "updated_at": str(data.get("updated_at") or ""),
         }
 
@@ -1075,6 +1537,7 @@ class WorkflowStore:
                 "title": workflow["title"],
                 "api_prompt": workflow["api_prompt"],
                 "pocket_config": next_config,
+                "graph_topology": workflow.get("graph_topology", {}),
                 "updated_at": updated_at,
             }
             _write_json_atomic(cls._path(cleaned_id), payload)
@@ -1116,6 +1579,7 @@ class WorkflowStore:
                 with _state_lock:
                     _state["api_prompt"] = next_workflow["api_prompt"]
                     _state["config"] = next_workflow["pocket_config"]
+                    _state["graph_topology"] = next_workflow.get("graph_topology", {})
                     _state["updated_at"] = next_workflow["updated_at"]
                 sync_payload = {
                     "title": next_workflow["pocket_config"]["display_title"],
@@ -1134,6 +1598,7 @@ class WorkflowStore:
             with _state_lock:
                 _state["api_prompt"] = None
                 _state["config"] = None
+                _state["graph_topology"] = {}
                 _state["updated_at"] = None
             PromptServer.instance.send_sync(
                 "pocket:template_synced",
@@ -1173,6 +1638,7 @@ def _restore_active_workflow() -> None:
     with _state_lock:
         _state["api_prompt"] = restored["api_prompt"]
         _state["config"] = cfg
+        _state["graph_topology"] = restored.get("graph_topology", {})
         _state["updated_at"] = restored["updated_at"]
     logger.info(
         "PocketNAI 已恢复活跃工作流「%s」（%d 个槽位）",
@@ -1182,11 +1648,18 @@ def _restore_active_workflow() -> None:
 
 
 def _store_workflow_safely(
-    api_prompt: dict, config: dict, updated_at: str
+    api_prompt: dict,
+    config: dict,
+    updated_at: str,
+    graph_topology: dict | None = None,
 ) -> str | None:
     try:
         return WorkflowStore.save(
-            config["display_title"], api_prompt, config, updated_at
+            config["display_title"],
+            api_prompt,
+            config,
+            updated_at,
+            graph_topology=graph_topology,
         )
     except Exception:
         logger.exception(
@@ -1590,6 +2063,7 @@ def register_routes():
         with _state_lock:
             _state["api_prompt"] = workflow["api_prompt"]
             _state["config"] = config
+            _state["graph_topology"] = workflow.get("graph_topology", {})
             _state["updated_at"] = workflow["updated_at"]
             try:
                 WorkflowStore.mark_active(workflow["id"])
@@ -1775,13 +2249,17 @@ def register_routes():
         if existing and isinstance(existing.get("pocket_config"), dict):
             config = _merge_existing_layout(existing["pocket_config"], config)
 
+        topology = _clean_topology(data.get("graph_topology"))
         updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         api_copy = copy.deepcopy(api_prompt)
         with _state_lock:
             _state["api_prompt"] = api_copy
             _state["config"] = config
+            _state["graph_topology"] = topology
             _state["updated_at"] = updated_at
-            workflow_id = _store_workflow_safely(api_copy, config, updated_at)
+            workflow_id = _store_workflow_safely(
+                api_copy, config, updated_at, graph_topology=topology
+            )
 
         logger.info(
             "PocketNAI 已同步模板「%s」，槽位 %d 个",
@@ -1910,7 +2388,12 @@ def register_routes():
                 except Exception:
                     pass
 
-            workflow_id = _store_workflow_safely(disk_template, disk_config, updated_at)
+            workflow_id = _store_workflow_safely(
+                disk_template,
+                disk_config,
+                updated_at,
+                graph_topology=copy.deepcopy(_state.get("graph_topology") or {}),
+            )
 
         if skipped:
             logger.warning(
@@ -1949,6 +2432,7 @@ def register_routes():
         with _state_lock:
             template = copy.deepcopy(_state["api_prompt"])
             config = copy.deepcopy(_state["config"])
+            topology = copy.deepcopy(_state.get("graph_topology") or {})
         if template is None or config is None:
             return _error(
                 "尚未同步工作流模板，请先在 PC 端打开并保存工作流", status=409
@@ -1962,8 +2446,9 @@ def register_routes():
         prompt = template
         try:
             skipped = _inject_slots(prompt, config, slots_data)
+            _compile_prompt_with_groups(prompt, topology, config, slots_data)
         except ValueError as err:
-            return _error("槽位参数不合法", details=str(err))
+            return _error("槽位或分组参数不合法", details=str(err))
         if skipped:
             logger.warning(
                 "PocketNAI 跳过 %d 个失效槽位：%s",
